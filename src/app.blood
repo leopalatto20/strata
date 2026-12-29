@@ -60,6 +60,18 @@ priv const TIP_BORDER: u32 = 0x343B48
 /// Lens switcher labels, in `LensKind` order.
 pub const LENS_LABELS: [str; 2] = ["Churn Fire", "Language"]
 
+/// Smooth camera fly-to spring token (no overshoot, ~0.45 s settle).
+pub const FLY_SPRING: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.45, bounce: 0.0 },
+    exit: motion.Spring { duration: 0.45, bounce: 0.0 },
+}
+
+/// Minimal-duration spring used to keep `v.spring` tracking manual camera moves.
+priv const SNAP_SPRING: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.01, bounce: 0.0 },
+    exit: motion.Spring { duration: 0.01, bounce: 0.0 },
+}
+
 // ---------------------------------------------------------------------------------------------
 // Messages
 // ---------------------------------------------------------------------------------------------
@@ -92,12 +104,12 @@ pub struct Pointer {
 }
 
 /// App messages.
-@derive(Copy, Show)
 pub enum Msg {
     /// Lens switcher position (`0` Churn Fire, `1` Language).
     SetLens(u64)
     Pointer(Pointer)
     Scrub(strata.scrubber.ScrubMsg)
+    Jump(strata.jump.JumpMsg)
     ClearFocus
     /// Re-fit the camera to the whole city.
     FitView
@@ -161,6 +173,12 @@ pub struct Model {
     pub fit_zoom: f32
     /// The user panned or zoomed, so viewport resizes no longer re-fit the camera.
     pub camera_moved: bool
+    /// True when the camera is flying smoothly to `cam` via `v.spring`.
+    pub cam_animate: bool
+    /// Searchable index for the Cmd+K jump palette.
+    pub jump_index: strata.jump.JumpIndex
+    /// State of the Cmd+K jump palette overlay.
+    pub jump: strata.jump.Palette
     /// Tallest building anywhere in history, for camera fitting.
     priv max_height: f32
     priv scene_key: Option<SceneKey>
@@ -195,6 +213,7 @@ pub fn Model.new(
         max_height = std.f32.max(max_height, strata.lens.building_height(p.lines, p.bytes))
     }
     let files = timeline.file_count()
+    let jump_index = strata.jump.JumpIndex.build(timeline, layout)
     let m = Model {
         timeline,
         layout,
@@ -222,6 +241,9 @@ pub fn Model.new(
         repo_name,
         fit_zoom: 1.0,
         camera_moved: false,
+        cam_animate: false,
+        jump_index,
+        jump: strata.jump.Palette.new(),
         max_height,
         scene_key: .None,
     }
@@ -288,8 +310,15 @@ pub fn Model.selected_file(m: Model) -> Option<u32> {
 
 /// Render parameters for the current state at a `vw` x `vh` viewport.
 pub fn Model.scene_params(m: Model, vw: f32, vh: f32) -> strata.render.SceneParams {
+    m.scene_params_with_cam(m.cam, vw, vh)
+}
+
+/// Render parameters for the current state with an explicit camera (used during `v.spring` fly-to).
+pub fn Model.scene_params_with_cam(
+    m: Model, cam: strata.iso.Camera, vw: f32, vh: f32,
+) -> strata.render.SceneParams {
     strata.render.SceneParams {
-        cam: m.cam,
+        cam,
         viewport_w: vw,
         viewport_h: vh,
         lens: m.lens,
@@ -391,12 +420,94 @@ pub fn Model.zoom_at(mut m: Model, x: f32, y: f32, factor: f32) {
     let hi = m.fit_zoom * MAX_ZOOM_FRAC
     m.cam.zoom_at(x, y, m.viewport_w, m.viewport_h, factor, lo, hi)
     m.camera_moved = true
+    m.cam_animate = false
 }
 
 /// Pans by a screen-space delta.
 pub fn Model.pan(mut m: Model, dx: f32, dy: f32) {
     m.cam.pan_by_screen(dx, dy)
     m.camera_moved = true
+    m.cam_animate = false
+}
+
+/// Starts a smooth `v.spring` camera fly-to toward `target`.
+pub fn Model.fly_to(mut m: Model, target: strata.iso.Camera) {
+    m.cam = target
+    m.camera_moved = true
+    m.cam_animate = true
+}
+
+/// Focuses `file_id` and smoothly flies the camera to frame its building lot.
+pub fn Model.fly_to_file(mut m: Model, file_id: u32) -> bool {
+    let .Some(lot) = m.layout.lot_for(file_id) else { return false }
+    let height: f32 = match entry_for(m.state, file_id) {
+        .Some(e) => strata.lens.building_height(e.lines, e.bytes)
+        .None => {
+            let fid = file_id.to_u64()
+            if fid < m.timeline.peaks.len() {
+                let p = m.timeline.peaks[fid]
+                strata.lens.building_height(p.lines, p.bytes)
+            } else {
+                strata.lens.MIN_BUILDING_HEIGHT
+            }
+        }
+    }
+    let lo = m.fit_zoom * MIN_ZOOM_FRAC
+    let hi = m.fit_zoom * strata.jump.MAX_BUILDING_FLY_ZOOM_FRAC
+    let target = strata.jump.camera_for_lot(lot, height, m.viewport_w, m.viewport_h, lo, hi)
+    m.focus = .Building(file_id)
+    m.fly_to(target)
+    true
+}
+
+/// Focuses `district_id` and smoothly flies the camera to frame its bounding box.
+pub fn Model.fly_to_district(mut m: Model, district_id: u32) -> bool {
+    let .Some(dbox) = m.layout.district_for(district_id) else { return false }
+    let lo = m.fit_zoom * MIN_ZOOM_FRAC
+    let hi = m.fit_zoom * MAX_ZOOM_FRAC
+    let target = strata.jump.camera_for_district(dbox, m.max_height, m.viewport_w, m.viewport_h, lo, hi)
+    m.focus = if district_id == 0 { .None } else { .District(district_id) }
+    m.fly_to(target)
+    true
+}
+
+/// Pauses playback and seeks the timeline scrubber directly to `commit_ix`.
+pub fn Model.jump_to_commit(mut m: Model, commit_ix: u64) -> bool {
+    m.playback.pause()
+    let moved = m.playback.seek(commit_ix)
+    if moved && m.load_commit() && m.hover.is_some() && !m.drag.pressed {
+        m.hover_at(m.hover_x, m.hover_y)
+    }
+    moved
+}
+
+/// Jumps to `author_id`'s most recent commit and flies to a file they touched there.
+pub fn Model.jump_to_author(mut m: Model, author_id: u32) -> bool {
+    let .Some(commit_ix) = m.jump_index.latest_commit_for_author(author_id) else { return false }
+    let _ = m.jump_to_commit(commit_ix)
+    if commit_ix < m.timeline.deltas.len() {
+        let changes = m.timeline.deltas[commit_ix].changes
+        for c in changes {
+            if c.kind != strata.ChangeKind.Delete {
+                let _ = m.fly_to_file(c.file_id)
+                return true
+            }
+        }
+        if !changes.is_empty() {
+            let _ = m.fly_to_file(changes[0].file_id)
+        }
+    }
+    true
+}
+
+/// Executes one confirmed `JumpTarget` from the Cmd+K palette.
+pub fn Model.apply_jump(mut m: Model, target: strata.jump.JumpTarget) {
+    match target {
+        .File(fid) => { let _ = m.fly_to_file(fid) }
+        .District(did) => { let _ = m.fly_to_district(did) }
+        .Author(aid) => { let _ = m.jump_to_author(aid) }
+        .Commit(ix) => { let _ = m.jump_to_commit(ix) }
+    }
 }
 
 /// Adopts a new viewport size, re-fitting the camera if the user has not moved it.
@@ -460,7 +571,7 @@ pub fn Model.pointer(mut m: Model, p: Pointer) {
 
 /// Applies one message (the `on` callback of `ui.app.run`).
 pub fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
-    match msg {
+    match move msg {
         .SetLens(i) => m.set_lens(lens_from_index(i))
         .Pointer(p) => m.pointer(p)
         .Scrub(s) => {
@@ -473,8 +584,22 @@ pub fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 m.hover_at(m.hover_x, m.hover_y)
             }
         }
+        .Jump(jm) => {
+            let out = m.jump.update(move jm, m.jump_index)
+            if out.jumped is .Some(target) {
+                m.apply_jump(target)
+            }
+            if out.focus_input {
+                cmds.focus(strata.jump.query_field_id(ui.key("root").child("jump")))
+            } else if out.blur_input {
+                cmds.focus(ui.Id.none())
+            }
+        }
         .ClearFocus => m.focus = .None
-        .FitView => m.fit()
+        .FitView => {
+            m.fit()
+            m.cam_animate = true
+        }
     }
     let _ = m.sync_scene()
 }
@@ -485,25 +610,36 @@ pub fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
 
 /// Draws the whole window (the `draw` callback of `ui.app.run`).
 ///
-/// Keys: `"root"` > `"top"` (with `"repo"` and `"lens"`), `"viewport"` (the city, with the
-/// `"tip"` tooltip), and the `"timeline"` scope holding `strata.scrubber.draw_bar`'s `"bar"`.
+/// Keys: `"root"` > `"shell"` (`"top"`, `"viewport"`, `"timeline"`) and `"jump"` (the Cmd+K
+/// modal overlay when open).
 pub fn view(m: Model, mut v: ui.View<Msg>) {
     let win_w = v.width()
     let win_h = v.height()
     let (vw, vh) = viewport_for(win_w, win_h)
     let bg = strata.lens.Rgb.hex(strata.lens.BACKGROUND_RGB).to_color(1.0)
     let root_st = v.style(ui.Style { bg: .Some(bg) })
-    v.col("root", ui.Box { h: .Fill, style: root_st }) { mut v =>
-        v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Scrub(.TogglePlay))
-        v.key(ui.KeyIn.Left, ui.Mods {}, Msg.Scrub(.StepBack))
-        v.key(ui.KeyIn.Right, ui.Mods {}, Msg.Scrub(.StepForward))
-        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.ClearFocus)
-        v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, Msg.FitView)
-        draw_top_bar(m, mut v)
-        draw_viewport(m, mut v, vw, vh)
-        let hud = strata.scrubber.hud_for(m.timeline, m.state, strata.lens.DEFAULT_HEAT_DECAY)
-        v.scope("timeline", { move s: strata.scrubber.ScrubMsg => Msg.Scrub(s) }) { mut v =>
-            strata.scrubber.draw_bar(mut v, m.playback, hud, m.sparkline, win_w)
+    v.stack("root", ui.Box { h: .Fill, style: root_st }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, Msg.Jump(.Toggle))
+        v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { ctrl: true }, Msg.Jump(.Toggle))
+        if !m.jump.open {
+            v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Scrub(.TogglePlay))
+            v.key(ui.KeyIn.Left, ui.Mods {}, Msg.Scrub(.StepBack))
+            v.key(ui.KeyIn.Right, ui.Mods {}, Msg.Scrub(.StepForward))
+            v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.ClearFocus)
+            v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, Msg.FitView)
+        }
+        v.col("shell", ui.Box { h: .Fill }) { mut v =>
+            draw_top_bar(m, mut v)
+            draw_viewport(m, mut v, vw, vh)
+            let hud = strata.scrubber.hud_for(m.timeline, m.state, strata.lens.DEFAULT_HEAT_DECAY)
+            v.scope("timeline", { move s: strata.scrubber.ScrubMsg => Msg.Scrub(s) }) { mut v =>
+                strata.scrubber.draw_bar(mut v, m.playback, hud, m.sparkline, win_w)
+            }
+        }
+        if m.jump.open {
+            v.scope("jump", { move jm: strata.jump.JumpMsg => Msg.Jump(move jm) }) { mut v =>
+                strata.jump.draw_palette(mut v, m.jump, m.jump_index, win_w, win_h)
+            }
         }
     }
 }
@@ -529,7 +665,7 @@ priv fn draw_top_bar(m: Model, mut v: ui.View<Msg>) {
         v.text_box("repo", m.repo_name, .Hug, .Hug, title_st)
         v.text_box("info", info, .Hug, .Hug, muted_st)
         v.spacer("gap", .Fill, .Fixed(1.0))
-        v.text_box("hint", "drag to pan · scroll to zoom · click to focus · F to fit", .Hug, .Hug, muted_st)
+        v.text_box("hint", "⌘K jump · drag to pan · scroll to zoom · click to focus · F to fit", .Hug, .Hug, muted_st)
         ui.kit.segments(mut v, "lens", LENS_LABELS, lens_index(m.lens), 220.0, .Dark, { i => Msg.SetLens(i) })
     }
 }
@@ -537,17 +673,32 @@ priv fn draw_top_bar(m: Model, mut v: ui.View<Msg>) {
 priv fn draw_viewport(m: Model, mut v: ui.View<Msg>, vw: f32, vh: f32) {
     let vp_st = v.style(ui.Style { clip_children: true })
     v.stack("viewport", ui.Box { h: .Fill, style: vp_st }) { mut v =>
-        if vw == m.viewport_w && vh == m.viewport_h && m.scene_key.is_some() {
+        let tok = if m.cam_animate { FLY_SPRING } else { SNAP_SPRING }
+        let sp_pan_x = v.spring("cam_pan_x", m.cam.pan_x, tok)
+        let sp_pan_y = v.spring("cam_pan_y", m.cam.pan_y, tok)
+        let sp_zoom = v.spring("cam_zoom", m.cam.zoom, tok)
+        let draw_cam = if m.cam_animate {
+            strata.iso.Camera.new(sp_pan_x, sp_pan_y, std.f32.max(sp_zoom, 0.0001))
+        } else {
+            m.cam
+        }
+        let cam_matches = draw_cam.pan_x == m.cam.pan_x
+            && draw_cam.pan_y == m.cam.pan_y
+            && draw_cam.zoom == m.cam.zoom
+        if vw == m.viewport_w && vh == m.viewport_h && m.scene_key.is_some() && cam_matches {
             v.tris(m.scene.tris)
         } else {
-            // Resized since the last pointer event: render this frame at the real size.
+            // Resized since the last pointer event, or camera is mid-spring fly-to.
             let buf = strata.render.SceneBuffers.new()
-            let _ = strata.render.render_scene(mut buf, m.layout, m.state, m.timeline.files, m.scene_params(vw, vh))
+            let params = m.scene_params_with_cam(draw_cam, vw, vh)
+            let _ = strata.render.render_scene(mut buf, m.layout, m.state, m.timeline.files, params)
             v.tris(buf.tris)
         }
-        if m.hover is .Some(target) {
-            if !m.drag.pressed {
-                draw_tooltip(m, mut v, target, vw, vh)
+        if !m.jump.open {
+            if m.hover is .Some(target) {
+                if !m.drag.pressed {
+                    draw_tooltip(m, mut v, target, vw, vh)
+                }
             }
         }
     }

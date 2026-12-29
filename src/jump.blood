@@ -1,0 +1,684 @@
+namespace strata.jump
+
+// Cmd+K fuzzy jump palette over files, districts, authors, and commits.
+//
+// `JumpIndex` flattens a repository's interned file paths, non-root district paths, interned
+// author names, and commit subjects (with short SHAs) into parallel `items` and `lines` tables.
+// `Palette` owns the modal's open state, `ui.TextField` query, reusable `fuzzy.Matcher`, ranked
+// result indices, and keyboard selection.
+//
+// `draw_palette` renders the centered dark modal overlay with `v.text_field` and `v.on_key`
+// overrides for Up/Down/Enter/Esc. Selecting a file or district returns a `JumpTarget` that
+// `strata.app` uses to focus and fly the camera via `v.spring`; selecting a commit seeks the
+// timeline scrubber directly; selecting an author jumps to their latest commit and focuses a
+// file they touched.
+
+/// Maximum number of ranked results kept and displayed in the palette.
+pub const MAX_RESULTS: u64 = 12
+
+/// Maximum width of the palette modal card, in points.
+pub const CARD_MAX_W: f32 = 640.0
+
+/// Horizontal margin reserved around the palette card on narrow windows, in points.
+priv const CARD_MARGIN_X: f32 = 48.0
+
+/// Vertical offset of the palette card from the top of the window, in points.
+priv const CARD_TOP: f32 = 72.0
+
+/// Longest primary label shown in one result row, in bytes.
+priv const MAX_LABEL_BYTES: u64 = 64
+
+/// Longest secondary detail shown in one result row, in bytes.
+priv const MAX_DETAIL_BYTES: u64 = 38
+
+/// Fraction of the viewport a flown-to building fills along its tighter axis.
+pub const BUILDING_FLY_MARGIN: f32 = 0.35
+
+/// Fraction of the viewport a flown-to district fills along its tighter axis.
+pub const DISTRICT_FLY_MARGIN: f32 = 0.72
+
+/// Maximum zoom multiple of `fit_zoom` when flying to a single small building.
+pub const MAX_BUILDING_FLY_ZOOM_FRAC: f32 = 12.0
+
+priv const BACKDROP_RGB: u32 = 0x07090D
+priv const CARD_BG: u32 = 0x161A22
+priv const CARD_BORDER: u32 = 0x2E3545
+priv const INPUT_BG: u32 = 0x10131A
+priv const INPUT_BORDER: u32 = 0x2A3140
+priv const ROW_SELECTED_BG: u32 = 0x252D3D
+priv const ROW_HOVER_BG: u32 = 0x1D2330
+priv const TEXT_MAIN: u32 = 0xE6E9EF
+priv const TEXT_MUTED: u32 = 0x8A93A3
+priv const DIVIDER_RGB: u32 = 0x232833
+
+priv const BADGE_FILE: u32 = 0x38BDF8
+priv const BADGE_DISTRICT: u32 = 0xF59E0B
+priv const BADGE_AUTHOR: u32 = 0xA78BFA
+priv const BADGE_COMMIT: u32 = 0x34D399
+
+// ---------------------------------------------------------------------------------------------
+// Targets & Index
+// ---------------------------------------------------------------------------------------------
+
+/// Category of one jumpable entity in the palette.
+@derive(Copy, Eq, Show)
+pub enum EntryKind {
+    File
+    District
+    Author
+    Commit
+}
+
+/// Short badge text for `kind`.
+pub fn EntryKind.badge(kind: EntryKind) -> str {
+    match kind {
+        .File => "FILE"
+        .District => "DIR"
+        .Author => "AUTHOR"
+        .Commit => "COMMIT"
+    }
+}
+
+/// Accent sRGB hex color for `kind`.
+pub fn EntryKind.accent_rgb(kind: EntryKind) -> u32 {
+    match kind {
+        .File => BADGE_FILE
+        .District => BADGE_DISTRICT
+        .Author => BADGE_AUTHOR
+        .Commit => BADGE_COMMIT
+    }
+}
+
+/// Entity chosen from the jump palette.
+@derive(Copy, Eq, Show)
+pub enum JumpTarget {
+    /// Interned file ID (`Timeline.files[file_id]`).
+    File(u32)
+    /// Non-root district ID (`CityLayout.districts[district_id]`).
+    District(u32)
+    /// Interned author ID (`Timeline.authors[author_id]`).
+    Author(u32)
+    /// Commit index (`Timeline.commits[commit_ix]`).
+    Commit(u64)
+}
+
+/// Display metadata for one indexed entity.
+pub struct JumpItem {
+    pub target: JumpTarget
+    pub kind: EntryKind
+    /// Primary text shown in the result row.
+    pub label: str
+    /// Secondary metadata shown on the right of the result row.
+    pub detail: str
+}
+
+/// Searchable index over all files, non-root districts, authors, and commits in a repository.
+pub struct JumpIndex {
+    /// Parallel with `lines`: `items[i]` describes `lines[i]`.
+    pub items: Vec<JumpItem>
+    /// Search strings handed to `fuzzy.Matcher.rank_lines`.
+    pub lines: Vec<str>
+    /// Most recent commit index authored by each interned author (`author_latest[author_id]`).
+    pub author_latest: Vec<u64>
+    /// Total commits authored by each interned author (`author_commits[author_id]`).
+    pub author_commits: Vec<u64>
+}
+
+/// Builds a `JumpIndex` from a loaded `Timeline` and its `CityLayout`.
+pub fn JumpIndex.build(timeline: strata.Timeline, layout: strata.layout.CityLayout) -> JumpIndex {
+    JumpIndex.from_parts(timeline.files, timeline.peaks, timeline.authors, timeline.commits, layout)
+}
+
+/// Builds a `JumpIndex` from parallel file, peak, author, and commit slices plus a `CityLayout`.
+pub fn JumpIndex.from_parts(
+    files: [str],
+    peaks: [strata.FilePeak],
+    authors: [str],
+    commits: [strata.CommitMeta],
+    layout: strata.layout.CityLayout,
+) -> JumpIndex {
+    let n_files = files.len()
+    let n_districts = layout.districts.len()
+    let n_authors = authors.len()
+    let n_commits = commits.len()
+
+    let author_commits: Vec<u64> = Vec.filled(n_authors, 0)
+    let author_latest: Vec<u64> = Vec.filled(n_authors, 0)
+    for ix in 0..n_commits {
+        let aid = commits[ix].author_id.to_u64()
+        if aid < n_authors {
+            author_commits[aid] += 1
+            author_latest[aid] = ix
+        }
+    }
+
+    let cap = n_files + n_districts + n_authors + n_commits
+    let items: Vec<JumpItem> = Vec.with_capacity(cap)
+    let lines: Vec<str> = Vec.with_capacity(cap)
+
+    // 1. Interned file paths.
+    for fid in 0..n_files {
+        let path = files[fid]
+        let peak = if fid < peaks.len() { peaks[fid] } else { strata.FilePeak { lines: 0, bytes: 0 } }
+        let detail = if peak.lines > 0 {
+            "${strata.scrubber.group_thousands(peak.lines)} peak LOC"
+        } else {
+            "${strata.scrubber.group_thousands(peak.bytes)} B"
+        }
+        items.push(JumpItem {
+            target: .File(fid.to_u32()),
+            kind: .File,
+            label: path.clone(),
+            detail,
+        })
+        lines.push(path.clone())
+    }
+
+    // 2. Non-root directory districts.
+    for did in 0..n_districts {
+        let d = layout.districts[did]
+        if d.id == 0 || d.path.is_empty() {
+            continue
+        }
+        items.push(JumpItem {
+            target: .District(d.id),
+            kind: .District,
+            label: "${d.path}/",
+            detail: "district · depth ${d.depth}",
+        })
+        lines.push(d.path.clone())
+    }
+
+    // 3. Interned authors.
+    for aid in 0..n_authors {
+        let name = authors[aid]
+        let count = author_commits[aid]
+        let detail = if count == 1 { "1 commit" } else { "${strata.scrubber.group_thousands(count)} commits" }
+        items.push(JumpItem {
+            target: .Author(aid.to_u32()),
+            kind: .Author,
+            label: name.clone(),
+            detail,
+        })
+        lines.push(name.clone())
+    }
+
+    // 4. Commit subjects (newest first so ties favor recent history).
+    for k in 0..n_commits {
+        let ix = n_commits - 1 - k
+        let c = commits[ix]
+        let aid = c.author_id.to_u64()
+        let author = if aid < n_authors { authors[aid].clone() } else { "unknown" }
+        let line = if c.summary.is_empty() { c.short_sha.clone() } else { "${c.short_sha} ${c.summary}" }
+        let label = if c.summary.is_empty() { c.short_sha.clone() } else { c.summary.clone() }
+        items.push(JumpItem {
+            target: .Commit(ix),
+            kind: .Commit,
+            label,
+            detail: "${c.short_sha} · $author",
+        })
+        lines.push(line)
+    }
+
+    JumpIndex { items, lines, author_latest, author_commits }
+}
+
+/// Number of indexed jumpable entities.
+pub fn JumpIndex.len(idx: JumpIndex) -> u64 {
+    idx.items.len()
+}
+
+/// Latest commit index authored by `author_id`, if in range.
+pub fn JumpIndex.latest_commit_for_author(idx: JumpIndex, author_id: u32) -> Option<u64> {
+    let aid = author_id.to_u64()
+    if aid < idx.author_latest.len() && idx.author_commits[aid] > 0 {
+        .Some(idx.author_latest[aid])
+    } else {
+        .None
+    }
+}
+
+/// Ranks `idx.lines` against `query` using `fuzzy.Matcher.rank_lines` (`CaseMode.Smart`,
+/// `QueryMode.Fuzzy`), returning up to `limit` matches best-first.
+pub fn rank(mut matcher: fuzzy.Matcher, idx: JumpIndex, query: str, limit: u64) -> Vec<fuzzy.Ranked> {
+    matcher.rank_lines(query, idx.lines.view_of(), limit, fuzzy.QueryMode.Fuzzy)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Camera fly-to geometry
+// ---------------------------------------------------------------------------------------------
+
+/// Computes a camera centered on the isometric prism `[x, x + w] x [y, y + h]` of height `height`,
+/// sized to occupy `margin` of the tighter viewport axis and clamped to `[min_zoom, max_zoom]`.
+pub fn camera_for_box(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    height: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    margin: f32,
+    min_zoom: f32,
+    max_zoom: f32,
+) -> strata.iso.Camera {
+    let safe_w = std.f32.max(w, 0.0)
+    let safe_h = std.f32.max(h, 0.0)
+    let safe_z = std.f32.max(height, 0.0)
+    let span_x = (safe_w + safe_h) * strata.iso.ISO_X_SCALE
+    let span_y = (safe_w + safe_h) * strata.iso.ISO_Y_SCALE + safe_z * strata.iso.ISO_Z_SCALE
+    let lo = std.f32.max(std.f32.min(min_zoom, max_zoom), 0.0001)
+    let hi = std.f32.max(std.f32.max(min_zoom, max_zoom), lo)
+
+    let raw_zoom: f32 = if span_x > 0.0 && span_y > 0.0 && viewport_w > 0.0 && viewport_h > 0.0 {
+        std.f32.min(viewport_w * margin / span_x, viewport_h * margin / span_y)
+    } else {
+        lo
+    }
+    let zoom = std.f32.clamp(raw_zoom, lo, hi)
+    let mx = x + safe_w * 0.5
+    let my = y + safe_h * 0.5
+    let cx = (mx - my) * strata.iso.ISO_X_SCALE
+    let cy = (mx + my) * strata.iso.ISO_Y_SCALE - safe_z * 0.5 * strata.iso.ISO_Z_SCALE
+    strata.iso.Camera.new(-cx * zoom, -cy * zoom, zoom)
+}
+
+/// Target camera that frames building `lot` (with `height`) in the viewport.
+pub fn camera_for_lot(
+    lot: strata.layout.BuildingLot,
+    height: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    min_zoom: f32,
+    max_zoom: f32,
+) -> strata.iso.Camera {
+    camera_for_box(
+        lot.x,
+        lot.y,
+        lot.w,
+        lot.h,
+        height,
+        viewport_w,
+        viewport_h,
+        BUILDING_FLY_MARGIN,
+        min_zoom,
+        max_zoom,
+    )
+}
+
+/// Target camera that frames district `box` (and its tallest buildings up to `max_height`).
+pub fn camera_for_district(
+    box: strata.layout.DistrictBox,
+    max_height: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    min_zoom: f32,
+    max_zoom: f32,
+) -> strata.iso.Camera {
+    camera_for_box(
+        box.x,
+        box.y,
+        box.w,
+        box.h,
+        max_height,
+        viewport_w,
+        viewport_h,
+        DISTRICT_FLY_MARGIN,
+        min_zoom,
+        max_zoom,
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Palette State Machine
+// ---------------------------------------------------------------------------------------------
+
+/// Messages emitted by the jump palette overlay.
+pub enum JumpMsg {
+    /// Open if closed, close if open (`Cmd+K` / `Ctrl+K`).
+    Toggle
+    Open
+    /// Dismiss without jumping (`Esc` or backdrop click).
+    Close
+    /// Text-field edit from `ui.View.text_field`.
+    Edit(ui.FieldChange)
+    /// Move the highlighted result by `delta` (`-1` up, `+1` down), wrapping around.
+    MoveSelection(i64)
+    /// Confirm the currently highlighted result (`Enter`).
+    Confirm
+    /// Click-pick result at row `ix`.
+    Pick(u64)
+    /// Absorbs clicks on non-interactive card chrome so they do not dismiss the backdrop.
+    Noop
+}
+
+/// Outcome of `Palette.update`.
+@derive(Copy, Eq, Show)
+pub struct PaletteOut {
+    /// Target to jump to when the user confirmed or clicked a result.
+    pub jumped: Option<JumpTarget>
+    /// True when the palette just opened and the search field should receive keyboard focus.
+    pub focus_input: bool
+    /// True when the palette just closed and keyboard focus should be cleared.
+    pub blur_input: bool
+}
+
+/// State of the Cmd+K modal jump palette.
+pub struct Palette {
+    pub open: bool
+    pub field: ui.TextField
+    /// Current ranked matches (indices into `JumpIndex.items`).
+    pub results: Vec<fuzzy.Ranked>
+    /// Highlighted row index in `0..results.len()`.
+    pub selected: u64
+    priv matcher: fuzzy.Matcher
+}
+
+/// Constructs a closed, empty jump palette.
+pub fn Palette.new() -> Palette {
+    Palette {
+        open: false,
+        field: ui.TextField {},
+        results: [],
+        selected: 0,
+        matcher: fuzzy.Matcher.new(fuzzy.CaseMode.Smart),
+    }
+}
+
+/// Current query text in the search field.
+pub fn Palette.query(p: Palette) -> str {
+    p.field.value.clone()
+}
+
+/// Re-ranks `idx` against the current `field.value`, clamping `selected`.
+pub fn Palette.refresh(mut p: Palette, idx: JumpIndex) {
+    p.results = rank(mut p.matcher, idx, p.field.value, MAX_RESULTS)
+    if p.results.is_empty() {
+        p.selected = 0
+    } else if p.selected >= p.results.len() {
+        p.selected = p.results.len() - 1
+    }
+}
+
+/// Sets the query text directly and refreshes ranked results (useful in tests and scripted flows).
+pub fn Palette.set_query(mut p: Palette, text: str, idx: JumpIndex) {
+    p.field.set(text)
+    p.selected = 0
+    p.refresh(idx)
+}
+
+/// Opens the palette with an empty query and populates initial results.
+pub fn Palette.open_fresh(mut p: Palette, idx: JumpIndex) {
+    p.open = true
+    p.field.set("")
+    p.selected = 0
+    p.refresh(idx)
+}
+
+/// Closes the palette.
+pub fn Palette.close(mut p: Palette) {
+    p.open = false
+}
+
+/// Moves `selected` by `delta` with wrap-around across `results`.
+pub fn Palette.move_selection(mut p: Palette, delta: i64) {
+    let n = p.results.len()
+    if n == 0 {
+        p.selected = 0
+        return
+    }
+    if delta < 0 {
+        let step = (-delta).to_u64() % n
+        p.selected = (p.selected + n - step) % n
+    } else if delta > 0 {
+        let step = delta.to_u64() % n
+        p.selected = (p.selected + step) % n
+    }
+}
+
+/// Returns the `JumpTarget` of result row `row`, if valid.
+pub fn Palette.target_at(p: Palette, idx: JumpIndex, row: u64) -> Option<JumpTarget> {
+    if row >= p.results.len() {
+        return .None
+    }
+    let item_ix = p.results[row].index
+    if item_ix >= idx.items.len() {
+        return .None
+    }
+    .Some(idx.items[item_ix].target)
+}
+
+/// Returns the currently highlighted `JumpTarget`, if any.
+pub fn Palette.selected_target(p: Palette, idx: JumpIndex) -> Option<JumpTarget> {
+    p.target_at(idx, p.selected)
+}
+
+/// Applies one `JumpMsg` to `p`, returning whether a jump was confirmed and focus changes.
+pub fn Palette.update(mut p: Palette, move msg: JumpMsg, idx: JumpIndex) -> PaletteOut {
+    let idle = PaletteOut { jumped: .None, focus_input: false, blur_input: false }
+    match move msg {
+        .Toggle => {
+            if p.open {
+                p.close()
+                PaletteOut { jumped: .None, focus_input: false, blur_input: true }
+            } else {
+                p.open_fresh(idx)
+                PaletteOut { jumped: .None, focus_input: true, blur_input: false }
+            }
+        }
+        .Open => {
+            if p.open {
+                PaletteOut { jumped: .None, focus_input: true, blur_input: false }
+            } else {
+                p.open_fresh(idx)
+                PaletteOut { jumped: .None, focus_input: true, blur_input: false }
+            }
+        }
+        .Close => {
+            if !p.open {
+                return idle
+            }
+            p.close()
+            PaletteOut { jumped: .None, focus_input: false, blur_input: true }
+        }
+        .Edit(change) => {
+            if !p.open {
+                return idle
+            }
+            let act = p.field.apply_change(change)
+            if act == ui.FieldAction.Changed {
+                p.selected = 0
+                p.refresh(idx)
+            }
+            idle
+        }
+        .MoveSelection(delta) => {
+            if !p.open {
+                return idle
+            }
+            p.move_selection(delta)
+            idle
+        }
+        .Confirm => {
+            if !p.open {
+                return idle
+            }
+            let target = p.selected_target(idx)
+            if target.is_some() {
+                p.close()
+                PaletteOut { jumped: target, focus_input: false, blur_input: true }
+            } else {
+                idle
+            }
+        }
+        .Pick(row) => {
+            if !p.open {
+                return idle
+            }
+            let target = p.target_at(idx, row)
+            if target.is_some() {
+                p.close()
+                PaletteOut { jumped: target, focus_input: false, blur_input: true }
+            } else {
+                idle
+            }
+        }
+        .Noop => idle
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// View
+// ---------------------------------------------------------------------------------------------
+
+/// Stable `ui.Id` of the palette's search text field inside `scope_id`.
+pub fn query_field_id(scope_id: ui.Id) -> ui.Id {
+    scope_id.child("backdrop").child("card").child("search_row").child("query")
+}
+
+/// Draws the Cmd+K modal overlay when `p.open` is true.
+pub fn draw_palette(mut v: ui.View<JumpMsg>, p: Palette, idx: JumpIndex, win_w: f32, win_h: f32) {
+    if !p.open {
+        return
+    }
+    let card_w = std.f32.max(std.f32.min(CARD_MAX_W, win_w - CARD_MARGIN_X), 260.0)
+    let top_pad = std.f32.min(CARD_TOP, std.f32.max(win_h * 0.1, 16.0))
+
+    let backdrop_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(BACKDROP_RGB, 0.62)),
+        pad: ui.Insets { left: 0.0, top: top_pad, right: 0.0, bottom: 24.0 },
+        overlay: true,
+        blocks_input: true,
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(CARD_BG, 0.98)),
+        border: .Some(ui.Color.from_rgb(CARD_BORDER, 1.0)),
+        border_w: 1.0,
+        radius: 12.0,
+        pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 10.0 },
+        shadow_blur: 28.0,
+        shadow_dy: 10.0,
+        shadow_alpha: 0.55,
+        clip_children: true,
+    })
+    let input_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(INPUT_BG, 1.0)),
+        border: .Some(ui.Color.from_rgb(INPUT_BORDER, 1.0)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 },
+        color: .Some(ui.Color.from_rgb(TEXT_MAIN, 1.0)),
+        font: ui.Font { scale: 1.05 },
+    })
+    let divider_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(DIVIDER_RGB, 1.0)),
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_MUTED, 1.0)),
+        font: ui.Font { scale: 0.86 },
+    })
+
+    v.col("backdrop", ui.Box { h: .Fill, align: .Center, style: backdrop_st }) { mut v =>
+        v.on_click(JumpMsg.Close)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, JumpMsg.Close)
+        v.key(ui.KeyIn.Down, ui.Mods {}, JumpMsg.MoveSelection(1))
+        v.key(ui.KeyIn.Up, ui.Mods {}, JumpMsg.MoveSelection(-1))
+        v.key(ui.KeyIn.Enter, ui.Mods {}, JumpMsg.Confirm)
+
+        v.col("card", ui.Box { w: .Fixed(card_w), gap: 8.0, style: card_st }) { mut v =>
+            v.on_click(JumpMsg.Noop)
+
+            v.row("search_row", ui.Box { h: .Hug, align: .Center }) { mut v =>
+                v.text_field(
+                    "query",
+                    "Jump to file, directory, author, or commit…",
+                    p.field,
+                    ui.FieldSpec { w: .Fill, h: .Fixed(36.0), style: input_st },
+                    { move c => JumpMsg.Edit(move c) },
+                )
+                v.on_key(ui.KeyIn.Down, ui.Mods {}, JumpMsg.MoveSelection(1))
+                v.on_key(ui.KeyIn.Up, ui.Mods {}, JumpMsg.MoveSelection(-1))
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, JumpMsg.Confirm)
+                v.on_key(ui.KeyIn.Escape, ui.Mods {}, JumpMsg.Close)
+                v.on_key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, JumpMsg.Close)
+                v.on_key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { ctrl: true }, JumpMsg.Close)
+            }
+
+            v.spacer_styled("sep", .Fill, .Fixed(1.0), divider_st)
+
+            draw_results(mut v, p, idx, muted_st)
+
+            v.spacer_styled("sep_bot", .Fill, .Fixed(1.0), divider_st)
+
+            let n = p.results.len()
+            let count_txt = if n == 1 { "1 match" } else { "$n matches" }
+            v.row("footer", ui.Box { h: .Hug, align: .Center }) { mut v =>
+                v.text_box("keys", "↑↓ navigate · ↵ jump · esc close", .Hug, .Hug, muted_st)
+                v.spacer("gap", .Fill, .Fixed(1.0))
+                v.text_box("count", count_txt, .Hug, .Hug, muted_st)
+            }
+        }
+    }
+}
+
+priv fn draw_results(mut v: ui.View<JumpMsg>, p: Palette, idx: JumpIndex, muted_st: ui.StyleId) {
+    if p.results.is_empty() {
+        let empty_st = v.style(ui.Style {
+            pad: ui.Insets { left: 8.0, top: 18.0, right: 8.0, bottom: 18.0 },
+        })
+        v.row("empty", ui.Box { h: .Hug, align: .Center, style: empty_st }) { mut v =>
+            v.text_box("msg", "No matching files, districts, authors, or commits", .Hug, .Hug, muted_st)
+        }
+        return
+    }
+
+    let row_st = v.style(ui.Style {
+        radius: 7.0,
+        pad: ui.Insets { left: 8.0, top: 6.0, right: 10.0, bottom: 6.0 },
+        hover_bg: .Some(ui.Color.from_rgb(ROW_HOVER_BG, 1.0)),
+    })
+    let row_sel_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(ROW_SELECTED_BG, 1.0)),
+        radius: 7.0,
+        pad: ui.Insets { left: 8.0, top: 6.0, right: 10.0, bottom: 6.0 },
+    })
+    let label_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_MAIN, 1.0)),
+        font: ui.Font { face: ui.FACE_MEDIUM, scale: 0.96 },
+    })
+    let detail_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_MUTED, 1.0)),
+        font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.86 },
+    })
+
+    v.col("results", ui.Box { h: .Hug, gap: 2.0 }) { mut v =>
+        for i in 0..p.results.len() {
+            let item_ix = p.results[i].index
+            if item_ix >= idx.items.len() {
+                continue
+            }
+            let item = idx.items[item_ix]
+            let is_sel = i == p.selected
+            let st = if is_sel { row_sel_st } else { row_st }
+            let accent = item.kind.accent_rgb()
+            let badge_st = v.style(ui.Style {
+                bg: .Some(ui.Color.from_rgb(accent, 0.16)),
+                border: .Some(ui.Color.from_rgb(accent, 0.45)),
+                border_w: 1.0,
+                radius: 4.0,
+                pad: ui.Insets { left: 5.0, top: 2.0, right: 5.0, bottom: 2.0 },
+                color: .Some(ui.Color.from_rgb(accent, 1.0)),
+                font: ui.Font { face: ui.FACE_SEMIBOLD, scale: 0.76 },
+            })
+            let label = strata.scrubber.ellipsize(item.label, MAX_LABEL_BYTES)
+            let detail = strata.scrubber.ellipsize(item.detail, MAX_DETAIL_BYTES)
+            v.row_ix(i, ui.Box { h: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
+                v.on_click(JumpMsg.Pick(i))
+                v.text_box("badge", item.kind.badge(), .Fixed(56.0), .Hug, badge_st)
+                v.text_box("label", label, .Hug, .Hug, label_st)
+                v.spacer("gap", .Fill, .Fixed(1.0))
+                v.text_box("detail", detail, .Hug, .Hug, detail_st)
+            }
+        }
+    }
+}

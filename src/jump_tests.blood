@@ -1,0 +1,411 @@
+namespace strata.jump
+
+// ---------------------------------------------------------------------------------------------
+// Helpers & Fixtures
+// ---------------------------------------------------------------------------------------------
+
+priv fn app_fixture() -> strata.app.Model needs { std.sys.Fs } fails { strata.IngestError, git.Error, std.sys.IoError } {
+    let (vw, vh) = strata.app.viewport_for(strata.app.WINDOW_W, strata.app.WINDOW_H)
+    strata.app.load(".", vw, vh)?
+}
+
+priv fn scene_on(
+    mut m: strata.app.Model, move msg: strata.app.Msg, move cmds: ui.Cmds<strata.app.Msg>,
+) -> ui.Cmds<strata.app.Msg> {
+    let c = move cmds
+    strata.app.update(mut m, move msg, mut c)
+    c
+}
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+/// Sends every ASCII byte of `s` as a `ui.Input.Key` press into the scene.
+priv fn type_chars(
+    mut w: ui.Scene<strata.app.Msg>,
+    mut m: strata.app.Model,
+    s: str,
+) {
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == ' ' {
+            w.input_with(mut m, ui.Input.Key { key: .Space }, strata.app.view, scene_on)
+        } else {
+            w.input_with(mut m, ui.Input.Key { key: .Char { ch: ch.to_u32() } }, strata.app.view, scene_on)
+        }
+    }
+}
+
+/// Builds a synthetic `JumpIndex` with distinct entries for all 4 entity kinds so ranking
+/// accuracy can be verified deterministically.
+priv fn synthetic_index() -> JumpIndex {
+    let paths: Vec<str> = [
+        "src/engine/renderer.blood",
+        "src/engine/camera.blood",
+        "docs/architecture.md",
+        "README.md",
+    ]
+    let peaks: Vec<strata.FilePeak> = [
+        strata.FilePeak { lines: 420, bytes: 14000 },
+        strata.FilePeak { lines: 180, bytes: 6000 },
+        strata.FilePeak { lines: 95, bytes: 3800 },
+        strata.FilePeak { lines: 40, bytes: 1200 },
+    ]
+    let layout = strata.layout.build_layout_from_files(paths.view_of(), peaks.view_of(), 400.0, 400.0)
+    let authors: Vec<str> = ["Ada Lovelace", "Grace Hopper"]
+    let commits: Vec<strata.CommitMeta> = [
+        strata.CommitMeta {
+            sha: "1111111000000000000000000000000000000000",
+            short_sha: "1111111",
+            timestamp: 1700000000,
+            author_id: 0,
+            summary: "feat: bootstrap isometric renderer",
+            message: "feat: bootstrap isometric renderer",
+            files_touched: 1,
+            lines_added: 100,
+            lines_deleted: 0,
+        },
+        strata.CommitMeta {
+            sha: "2222222000000000000000000000000000000000",
+            short_sha: "2222222",
+            timestamp: 1700003600,
+            author_id: 1,
+            summary: "fix: quaternion camera drift",
+            message: "fix: quaternion camera drift",
+            files_touched: 1,
+            lines_added: 12,
+            lines_deleted: 4,
+        },
+        strata.CommitMeta {
+            sha: "3333333000000000000000000000000000000000",
+            short_sha: "3333333",
+            timestamp: 1700007200,
+            author_id: 0,
+            summary: "docs: explain treemap strata",
+            message: "docs: explain treemap strata",
+            files_touched: 1,
+            lines_added: 50,
+            lines_deleted: 2,
+        },
+    ]
+    JumpIndex.from_parts(paths.view_of(), peaks.view_of(), authors.view_of(), commits.view_of(), layout)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ranking accuracy across all 4 entity kinds
+// ---------------------------------------------------------------------------------------------
+
+test "JumpIndex indexes files, non-root districts, authors, and commits with latest author commit" {
+    let idx = synthetic_index()
+    // 4 files + 3 non-root districts (docs, src, src/engine) + 2 authors + 3 commits = 12
+    assert idx.len() == 12
+    assert idx.lines.len() == idx.items.len()
+    assert idx.latest_commit_for_author(0) == .Some(2)
+    assert idx.latest_commit_for_author(1) == .Some(1)
+    assert idx.latest_commit_for_author(99) is .None
+
+    let n_files: u64 = 0
+    let n_dirs: u64 = 0
+    let n_authors: u64 = 0
+    let n_commits: u64 = 0
+    for item in idx.items {
+        match item.kind {
+            .File => n_files += 1
+            .District => n_dirs += 1
+            .Author => n_authors += 1
+            .Commit => n_commits += 1
+        }
+    }
+    assert n_files == 4 && n_dirs == 3 && n_authors == 2 && n_commits == 3
+}
+
+test "fuzzy ranking accurately surfaces files, districts, authors, and commits" {
+    let idx = synthetic_index()
+    let m = fuzzy.Matcher.new(fuzzy.CaseMode.Smart)
+
+    // 1. File path query (subsequence + filename).
+    let file_hits = rank(mut m, idx, "renderer.blood", MAX_RESULTS)
+    assert !file_hits.is_empty()
+    assert idx.items[file_hits[0].index].target == JumpTarget.File(0)
+
+    let file_subseq = rank(mut m, idx, "engcam", MAX_RESULTS)
+    assert !file_subseq.is_empty()
+    assert idx.items[file_subseq[0].index].target == JumpTarget.File(1)
+
+    // 2. District query.
+    let dir_hits = rank(mut m, idx, "src/engine", MAX_RESULTS)
+    assert !dir_hits.is_empty()
+    assert idx.items[dir_hits[0].index].kind == EntryKind.District
+    assert idx.items[dir_hits[0].index].label == "src/engine/"
+
+    // 3. Author query (smart-case lowercase matches mixed-case name).
+    let author_hits = rank(mut m, idx, "grace hopper", MAX_RESULTS)
+    assert !author_hits.is_empty()
+    assert idx.items[author_hits[0].index].target == JumpTarget.Author(1)
+
+    let author_subseq = rank(mut m, idx, "adalov", MAX_RESULTS)
+    assert !author_subseq.is_empty()
+    assert idx.items[author_subseq[0].index].target == JumpTarget.Author(0)
+
+    // 4. Commit query by subject and by short SHA.
+    let commit_subj = rank(mut m, idx, "quaternion", MAX_RESULTS)
+    assert !commit_subj.is_empty()
+    assert idx.items[commit_subj[0].index].target == JumpTarget.Commit(1)
+
+    let commit_sha = rank(mut m, idx, "3333333", MAX_RESULTS)
+    assert !commit_sha.is_empty()
+    assert idx.items[commit_sha[0].index].target == JumpTarget.Commit(2)
+
+    // 5. Empty query returns up to MAX_RESULTS entries; nonsense query returns empty.
+    let empty_hits = rank(mut m, idx, "", MAX_RESULTS)
+    assert empty_hits.len() == 12
+    let none_hits = rank(mut m, idx, "zzzz_no_such_entity_9999", MAX_RESULTS)
+    assert none_hits.is_empty()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Camera fly-to geometry & palette state machine
+// ---------------------------------------------------------------------------------------------
+
+test "camera_for_lot and camera_for_district center the target in the viewport within zoom bounds" {
+    let vw: f32 = 1280.0
+    let vh: f32 = 664.0
+    let lot = strata.layout.BuildingLot {
+        file_id: 0,
+        district_id: 1,
+        x: 120.0,
+        y: 80.0,
+        w: 24.0,
+        h: 18.0,
+        weight: 4.0,
+    }
+    let h: f32 = 20.0
+    let cam = camera_for_lot(lot, h, vw, vh, 0.2, 20.0)
+    assert cam.zoom >= 0.2 && cam.zoom <= 20.0
+    let center = strata.iso.project(cam, vw, vh, lot.x + lot.w * 0.5, lot.y + lot.h * 0.5, h * 0.5)
+    assert approx(center.x, vw * 0.5, 0.05) && approx(center.y, vh * 0.5, 0.05)
+
+    let dbox = strata.layout.DistrictBox {
+        id: 1,
+        parent_id: .Some(0),
+        depth: 1,
+        name: "src",
+        path: "src",
+        x: 10.0,
+        y: 20.0,
+        w: 180.0,
+        h: 140.0,
+    }
+    let dcam = camera_for_district(dbox, 30.0, vw, vh, 0.2, 20.0)
+    assert dcam.zoom >= 0.2 && dcam.zoom <= 20.0
+    let dcenter = strata.iso.project(dcam, vw, vh, dbox.x + dbox.w * 0.5, dbox.y + dbox.h * 0.5, 15.0)
+    assert approx(dcenter.x, vw * 0.5, 0.05) && approx(dcenter.y, vh * 0.5, 0.05)
+}
+
+test "Palette selection wraps around and Confirm/Pick/Close emit expected outcomes" {
+    let idx = synthetic_index()
+    let p = Palette.new()
+    assert !p.open
+
+    let o1 = p.update(.Toggle, idx)
+    assert p.open && o1.focus_input && !o1.blur_input && o1.jumped is .None
+    assert p.results.len() == 12 && p.selected == 0
+
+    // Wrap backward from 0 -> 11, then forward 11 -> 0.
+    let _ = p.update(.MoveSelection(-1), idx)
+    assert p.selected == 11
+    let _ = p.update(.MoveSelection(1), idx)
+    assert p.selected == 0
+
+    // No-match query: Confirm does nothing and keeps palette open.
+    p.set_query("no_match_zzz", idx)
+    assert p.results.is_empty()
+    let o_none = p.update(.Confirm, idx)
+    assert p.open && o_none.jumped is .None
+
+    // Matching query + Pick(0) returns target and closes.
+    p.set_query("quaternion", idx)
+    assert !p.results.is_empty()
+    let o_pick = p.update(.Pick(0), idx)
+    assert !p.open && o_pick.blur_input && o_pick.jumped == .Some(JumpTarget.Commit(1))
+
+    // Toggle open then Close via Esc.
+    let _ = p.update(.Open, idx)
+    assert p.open && p.query() == ""
+    let o_close = p.update(.Close, idx)
+    assert !p.open && o_close.blur_input && o_close.jumped is .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Headless keyboard flow (Cmd+K, type query, Up/Down, Enter, Esc) + spring fly-to
+// ---------------------------------------------------------------------------------------------
+
+test "headless keyboard flow: Cmd+K, type file query, Enter focuses and flies camera; Esc dismisses" {
+    provide { std.sys.SystemFs } {
+        let m = app_fixture()?
+        let w = ui.Scene.open<strata.app.Msg>(256, strata.app.WINDOW_W, strata.app.WINDOW_H)
+        w.prefer(.Instant)
+        let fake = ui.FakeShell {}
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+
+        let cam0 = m.cam
+        let cmd = ui.Mods { cmd: true }
+
+        // 1. Cmd+K opens palette and focuses search field.
+        w.input_with(mut m, ui.Input.Key { key: .Char { ch: 'k' }, mods: cmd }, strata.app.view, scene_on)
+        assert m.jump.open
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+
+        // 2. Typing "src/scrubber.blood" filters results with that file ranked #1.
+        // Note: 'f' and Space are inside the query or tested separately — typing must not trigger FitView/TogglePlay.
+        type_chars(mut w, mut m, "src/scrubber.blood")
+        assert m.jump.query() == "src/scrubber.blood"
+        assert !m.jump.results.is_empty()
+        let .Some(.File(expected_fid)) = m.jump.selected_target(m.jump_index) else { assert false; return }
+        assert m.timeline.files[expected_fid.to_u64()] == "src/scrubber.blood"
+
+        // 3. Pressing Enter closes palette, focuses the building, and starts camera fly-to.
+        w.input_with(mut m, ui.Input.Key { key: .Enter }, strata.app.view, scene_on)
+        assert !m.jump.open
+        assert m.focus == strata.lens.FocusState.Building(expected_fid)
+        assert m.cam_animate && m.camera_moved
+        assert m.cam.pan_x != cam0.pan_x || m.cam.pan_y != cam0.pan_y || m.cam.zoom != cam0.zoom
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+
+        // 4. Cmd+K -> type query (including 'f' and space) -> Esc dismisses without changing state.
+        let focus_before = m.focus
+        let cam_before = m.cam
+        let commit_before = m.playback.commit_ix
+        w.input_with(mut m, ui.Input.Key { key: .Char { ch: 'k' }, mods: cmd }, strata.app.view, scene_on)
+        assert m.jump.open && m.jump.query() == ""
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+        type_chars(mut w, mut m, "f ")
+        assert m.jump.query() == "f "
+        assert !m.playback.playing
+        w.input_with(mut m, ui.Input.Key { key: .Escape }, strata.app.view, scene_on)
+        assert !m.jump.open
+        assert m.focus == focus_before
+        assert m.cam.pan_x == cam_before.pan_x && m.cam.pan_y == cam_before.pan_y && m.cam.zoom == cam_before.zoom
+        assert m.playback.commit_ix == commit_before
+    }
+}
+
+test "headless Cmd+K jumping to a commit seeks timeline directly and jumping to a district focuses it" {
+    provide { std.sys.SystemFs } {
+        let m = app_fixture()?
+        assert m.timeline.len() >= 2
+        let w = ui.Scene.open<strata.app.Msg>(256, strata.app.WINDOW_W, strata.app.WINDOW_H)
+        w.prefer(.Instant)
+        let fake = ui.FakeShell {}
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+
+        let cmd = ui.Mods { cmd: true }
+
+        // Jump to commit 0 by its short SHA.
+        let root_sha = m.timeline.commits[0].short_sha.clone()
+        assert m.playback.commit_ix != 0
+        w.input_with(mut m, ui.Input.Key { key: .Char { ch: 'k' }, mods: cmd }, strata.app.view, scene_on)
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+        type_chars(mut w, mut m, root_sha)
+        assert !m.jump.results.is_empty()
+        let .Some(.Commit(cix)) = m.jump.selected_target(m.jump_index) else { assert false; return }
+        assert cix == 0
+        w.input_with(mut m, ui.Input.Key { key: .Enter }, strata.app.view, scene_on)
+        assert !m.jump.open
+        assert m.playback.commit_ix == 0 && m.state.commit_ix == 0
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+
+        // Jump to the "src" district.
+        w.input_with(mut m, ui.Input.Key { key: .Char { ch: 'k' }, mods: cmd }, strata.app.view, scene_on)
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+        type_chars(mut w, mut m, "src")
+        // Find the district row among results (may be #1 or via Down).
+        let found_dir = false
+        for _ in 0..m.jump.results.len() {
+            if m.jump.selected_target(m.jump_index) is .Some(.District(_)) {
+                found_dir = true
+                break
+            }
+            w.input_with(mut m, ui.Input.Key { key: .Down }, strata.app.view, scene_on)
+        }
+        assert found_dir
+        let .Some(.District(did)) = m.jump.selected_target(m.jump_index) else { assert false; return }
+        w.input_with(mut m, ui.Input.Key { key: .Enter }, strata.app.view, scene_on)
+        assert !m.jump.open
+        assert m.focus == strata.lens.FocusState.District(did)
+        assert m.cam_animate
+    }
+}
+
+test "headless Cmd+K jumping to an author seeks their latest commit and focuses a touched file" {
+    provide { std.sys.SystemFs } {
+        let m = app_fixture()?
+        assert m.timeline.authors.len() >= 1
+        // Start from commit 0 so jumping to an author with a later commit visibly moves the timeline.
+        let _ = m.jump_to_commit(0)
+        let _ = m.sync_scene()
+
+        let target_aid: u32 = m.timeline.commits[m.timeline.head_ix()].author_id
+        let author_name = m.timeline.authors[target_aid.to_u64()].clone()
+        let expected_commit = m.jump_index.latest_commit_for_author(target_aid)
+        assert expected_commit == .Some(m.timeline.head_ix())
+
+        let w = ui.Scene.open<strata.app.Msg>(256, strata.app.WINDOW_W, strata.app.WINDOW_H)
+        w.prefer(.Instant)
+        let fake = ui.FakeShell {}
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+
+        let cmd = ui.Mods { cmd: true }
+        w.input_with(mut m, ui.Input.Key { key: .Char { ch: 'k' }, mods: cmd }, strata.app.view, scene_on)
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+        type_chars(mut w, mut m, author_name)
+        let found_author = false
+        for _ in 0..m.jump.results.len() {
+            if m.jump.selected_target(m.jump_index) == .Some(JumpTarget.Author(target_aid)) {
+                found_author = true
+                break
+            }
+            w.input_with(mut m, ui.Input.Key { key: .Down }, strata.app.view, scene_on)
+        }
+        assert found_author
+        w.input_with(mut m, ui.Input.Key { key: .Enter }, strata.app.view, scene_on)
+        assert !m.jump.open
+        assert m.playback.commit_ix == m.timeline.head_ix()
+        assert m.state.commit_ix == m.timeline.head_ix()
+        assert m.focus is .Building(_)
+        assert m.cam_animate
+    }
+}
+
+test "camera fly-to animates smoothly through v.spring under Full motion preference" {
+    provide { std.sys.SystemFs } {
+        let m = app_fixture()?
+        let w = ui.Scene.open<strata.app.Msg>(256, strata.app.WINDOW_W, strata.app.WINDOW_H)
+        w.prefer(.Full)
+        let fake = ui.FakeShell {}
+
+        // Initial frame seeds the camera springs at fit_camera.
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+
+        // Trigger a fly-to via Cmd+K -> query -> Enter so the scene drives the spring.
+        let cmd = ui.Mods { cmd: true }
+        w.input_with(mut m, ui.Input.Key { key: .Char { ch: 'k' }, mods: cmd }, strata.app.view, scene_on)
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+        type_chars(mut w, mut m, "src/app.blood")
+        w.input_with(mut m, ui.Input.Key { key: .Enter }, strata.app.view, scene_on)
+        assert m.cam_animate
+        let presented_before = fake.presented
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+
+        // Step midway through the 450 ms spring, then past settle (1.5 s).
+        w.input_with(mut m, ui.Input.Tick { now_ns: 150000000 }, strata.app.view, scene_on)
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+        assert w.slab.shown.tris.len() >= m.stats.total_tris
+
+        w.input_with(mut m, ui.Input.Tick { now_ns: 1500000000 }, strata.app.view, scene_on)
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+        assert w.slab.shown.tris.len() >= m.stats.total_tris
+        assert fake.presented >= presented_before + 3
+    }
+}
