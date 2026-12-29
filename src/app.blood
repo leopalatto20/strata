@@ -58,7 +58,7 @@ priv const TIP_BG: u32 = 0x1B1F27
 priv const TIP_BORDER: u32 = 0x343B48
 
 /// Lens switcher labels, in `LensKind` order.
-pub const LENS_LABELS: [str; 2] = ["Churn Fire", "Language"]
+pub const LENS_LABELS: [str; 4] = ["Churn Fire", "Language", "Authors", "Clusters"]
 
 /// Smooth camera fly-to spring token (no overshoot, ~0.45 s settle).
 pub const FLY_SPRING: motion.Token = motion.Token {
@@ -105,7 +105,7 @@ pub struct Pointer {
 
 /// App messages.
 pub enum Msg {
-    /// Lens switcher position (`0` Churn Fire, `1` Language).
+    /// Lens switcher position (`0` Churn Fire, `1` Language, `2` Authors, `3` Clusters).
     SetLens(u64)
     Pointer(Pointer)
     Scrub(strata.scrubber.ScrubMsg)
@@ -190,6 +190,14 @@ pub struct Model {
     pub coupling: strata.coupling.CouplingGraph
     /// When true, show persistent co-change sky arcs even without hovering/selecting a building.
     pub show_arcs: bool
+    /// Cached per-file author stats for `author_stats.commit_ix` (recomputed lazily on commit change).
+    pub author_stats: Option<strata.cluster.AuthorStats>
+    /// Cached k-means cluster map for `clusters.commit_ix` (recomputed lazily on commit change).
+    pub clusters: Option<strata.cluster.ClusterMap>
+    /// Count of lazy `author_stats` recomputations (for cache verification).
+    pub author_stats_builds: u64
+    /// Count of lazy `clusters` recomputations (for cache verification).
+    pub cluster_builds: u64
     /// Tallest building anywhere in history, for camera fitting.
     priv max_height: f32
     priv scene_key: Option<SceneKey>
@@ -262,6 +270,10 @@ pub fn Model.new(
         inspector: strata.inspector.Inspector.new(),
         coupling,
         show_arcs: false,
+        author_stats: .None,
+        clusters: .None,
+        author_stats_builds: 0,
+        cluster_builds: 0,
         max_height,
         scene_key: .None,
     }
@@ -393,6 +405,48 @@ priv fn Model.key(m: Model) -> SceneKey {
     }
 }
 
+/// Ensures cached `author_stats` and `clusters` match `m.state.commit_ix` when the active lens
+/// needs them. Recomputes only on commit change or first activation of Authors/Clusters.
+pub fn Model.ensure_lens_data(mut m: Model) {
+    let need_authors = m.lens == .Authors || m.lens == .Clusters
+    let need_clusters = m.lens == .Clusters
+    if !need_authors {
+        return
+    }
+    let cix = m.state.commit_ix
+    let authors_fresh = if m.author_stats is .Some(a) { a.commit_ix == cix } else { false }
+    if !authors_fresh {
+        m.author_stats = .Some(strata.cluster.AuthorStats.compute(m.timeline, cix))
+        m.author_stats_builds += 1
+    }
+    if need_clusters {
+        let clusters_fresh = if m.clusters is .Some(c) { c.commit_ix == cix } else { false }
+        if !clusters_fresh {
+            if m.author_stats is .Some(a) {
+                let cm = strata.cluster.ClusterMap.build(m.timeline.file_count(), m.state, m.coupling, a)
+                m.clusters = .Some(cm)
+                m.cluster_builds += 1
+            }
+        }
+    }
+}
+
+priv fn render_with_lens_cache(
+    mut buf: strata.render.SceneBuffers,
+    layout: strata.layout.CityLayout,
+    state: strata.CommitState,
+    paths: [str],
+    author_stats: Option<strata.cluster.AuthorStats>,
+    clusters: Option<strata.cluster.ClusterMap>,
+    params: strata.render.SceneParams,
+) -> strata.render.RenderStats {
+    let empty_authors: Vec<strata.cluster.FileAuthorStats> = []
+    let empty_clusters: Vec<u32> = []
+    let authors = if author_stats is .Some(a) { a.files.view_of() } else { empty_authors.view_of() }
+    let cluster_ids = if clusters is .Some(c) { c.assignments.view_of() } else { empty_clusters.view_of() }
+    strata.render.render_scene_with(mut buf, layout, state, paths, authors, cluster_ids, params)
+}
+
 /// Re-renders `scene` if anything the frame depends on changed since the last render.
 /// Returns whether it rendered.
 pub fn Model.sync_scene(mut m: Model) -> bool {
@@ -402,8 +456,9 @@ pub fn Model.sync_scene(mut m: Model) -> bool {
             return false
         }
     }
+    m.ensure_lens_data()
     let params = m.scene_params(m.viewport_w, m.viewport_h)
-    m.stats = strata.render.render_scene(mut m.scene, m.layout, m.state, m.timeline.files, params)
+    m.stats = render_with_lens_cache(mut m.scene, m.layout, m.state, m.timeline.files, m.author_stats, m.clusters, params)
     m.scene_key = .Some(key)
     true
 }
@@ -439,7 +494,13 @@ pub fn Model.set_lens(mut m: Model, lens: strata.lens.LensKind) {
 
 /// The lens at lens switcher position `i`.
 pub fn lens_from_index(i: u64) -> strata.lens.LensKind {
-    if i == 0 { .ChurnFire } else { .Language }
+    match i {
+        0 => .ChurnFire
+        1 => .Language
+        2 => .Authors
+        3 => .Clusters
+        _ => .ChurnFire
+    }
 }
 
 /// Lens switcher position of `lens`.
@@ -447,6 +508,8 @@ pub fn lens_index(lens: strata.lens.LensKind) -> u64 {
     match lens {
         .ChurnFire => 0
         .Language => 1
+        .Authors => 2
+        .Clusters => 3
     }
 }
 
@@ -784,7 +847,7 @@ priv fn draw_top_bar(m: Model, mut v: ui.View<Msg>) {
             size: .Sm,
         }
         ui.kit.button(mut v, "arcs", arcs_label, arcs_style, .Dark, Msg.ToggleArcs)
-        ui.kit.segments(mut v, "lens", LENS_LABELS, lens_index(m.lens), 220.0, .Dark, { i => Msg.SetLens(i) })
+        ui.kit.segments(mut v, "lens", LENS_LABELS, lens_index(m.lens), 360.0, .Dark, { i => Msg.SetLens(i) })
     }
 }
 
@@ -809,7 +872,7 @@ priv fn draw_viewport(m: Model, mut v: ui.View<Msg>, vw: f32, vh: f32) {
             // Resized since the last pointer event, or camera is mid-spring fly-to.
             let buf = strata.render.SceneBuffers.new()
             let params = m.scene_params_with_cam(draw_cam, vw, vh)
-            let _ = strata.render.render_scene(mut buf, m.layout, m.state, m.timeline.files, params)
+            let _ = render_with_lens_cache(mut buf, m.layout, m.state, m.timeline.files, m.author_stats, m.clusters, params)
             v.tris(buf.tris)
         }
         if !m.jump.open {
@@ -880,7 +943,31 @@ pub fn tooltip_lines(m: Model, target: strata.iso.HitTarget) -> (str, str) {
                 .Some(e) => {
                     let age = strata.lens.commit_age(e.last_touched_commit, m.state.commit_ix)
                     let when = if age == 0 { "touched this commit" } else if age == 1 { "touched 1 commit ago" } else { "touched $age commits ago" }
-                    "${strata.scrubber.group_thousands(e.lines)} LOC · churn ${e.churn_count} · $when"
+                    let base = "${strata.scrubber.group_thousands(e.lines)} LOC · churn ${e.churn_count} · $when"
+                    match m.lens {
+                        .Authors => {
+                            if m.author_stats is .Some(a) {
+                                let st = a.for_file(f)
+                                let aid = st.primary_author_id.to_u64()
+                                let who = if aid < m.timeline.authors.len() { m.timeline.authors[aid] } else { "unknown" }
+                                base.push(" · $who")
+                                if st.contention > strata.lens.CONTENTION_THRESHOLD {
+                                    let pct = std.f32.round(st.contention * 100.0).to_u64()
+                                    base.push(" · contention ${pct}%")
+                                }
+                            }
+                            base
+                        }
+                        .Clusters => {
+                            if m.clusters is .Some(c) {
+                                if c.cluster_of(f) is .Some(cid) {
+                                    base.push(" · cluster #${cid + 1}")
+                                }
+                            }
+                            base
+                        }
+                        _ => base
+                    }
                 }
                 .None => "not present at this commit"
             }

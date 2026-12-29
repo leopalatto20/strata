@@ -1,0 +1,418 @@
+namespace strata.cluster
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn add_change(file_id: u32, lines: u64) -> strata.FileChange {
+    strata.FileChange {
+        kind: .Add,
+        file_id,
+        old_file_id: file_id,
+        lines,
+        bytes: lines * 32,
+        lines_added: lines,
+        lines_deleted: 0,
+    }
+}
+
+priv fn mod_change(file_id: u32, lines: u64) -> strata.FileChange {
+    strata.FileChange {
+        kind: .Modify,
+        file_id,
+        old_file_id: file_id,
+        lines,
+        bytes: lines * 32,
+        lines_added: 5,
+        lines_deleted: 2,
+    }
+}
+
+priv fn rename_change(old_file_id: u32, file_id: u32, lines: u64) -> strata.FileChange {
+    strata.FileChange {
+        kind: .Rename,
+        file_id,
+        old_file_id,
+        lines,
+        bytes: lines * 32,
+        lines_added: 0,
+        lines_deleted: 0,
+    }
+}
+
+priv fn delta(commit_ix: u64, author_id: u32, move changes: Vec<strata.FileChange>) -> strata.CommitDelta {
+    strata.CommitDelta { commit_ix, author_id, changes }
+}
+
+priv fn entry(file_id: u32, lines: u64, bytes: u64, churn_count: u64, last_author_id: u32) -> strata.FileEntry {
+    strata.FileEntry {
+        file_id,
+        lines,
+        bytes,
+        last_touched_commit: 10,
+        last_author_id,
+        churn_count,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Author stats & contention scoring
+// ---------------------------------------------------------------------------------------------
+
+test "author stats compute primary author, distinct count, entropy and contention" {
+    // 3 files:
+    //   file 0: solo author 1 across 4 commits -> contention 0.0
+    //   file 1: mostly author 2 (4x), one touch by author 3 -> low-moderate contention
+    //   file 2: authors 0 and 1 alternating 6 times -> high entropy & high contention
+    let deltas: Vec<strata.CommitDelta> = [
+        delta(0, 1, [add_change(0, 50)]),
+        delta(1, 1, [mod_change(0, 60)]),
+        delta(2, 1, [mod_change(0, 70)]),
+        delta(3, 1, [mod_change(0, 80)]),
+        delta(4, 2, [add_change(1, 40)]),
+        delta(5, 2, [mod_change(1, 45)]),
+        delta(6, 2, [mod_change(1, 50)]),
+        delta(7, 2, [mod_change(1, 55)]),
+        delta(8, 3, [mod_change(1, 60)]),
+        delta(9, 0, [add_change(2, 100)]),
+        delta(10, 1, [mod_change(2, 110)]),
+        delta(11, 0, [mod_change(2, 120)]),
+        delta(12, 1, [mod_change(2, 130)]),
+        delta(13, 0, [mod_change(2, 140)]),
+        delta(14, 1, [mod_change(2, 150)]),
+    ]
+
+    let stats = AuthorStats.from_deltas(3, deltas, 14)
+
+    let s0 = stats.for_file(0)
+    assert s0.primary_author_id == 1
+    assert s0.total_touches == 4
+    assert s0.distinct_authors == 1
+    assert s0.recent_switches == 0
+    assert approx(s0.entropy, 0.0, 0.0001)
+    assert approx(s0.contention, 0.0, 0.0001)
+
+    let s1 = stats.for_file(1)
+    assert s1.primary_author_id == 2
+    assert s1.total_touches == 5
+    assert s1.distinct_authors == 2
+    assert s1.recent_switches == 1
+    assert s1.entropy > 0.0 && s1.entropy < 1.0
+    assert s1.contention > 0.0
+
+    let s2 = stats.for_file(2)
+    // Tie 3-vs-3 between author 0 and author 1 breaks to lowest author_id (0).
+    assert s2.primary_author_id == 0
+    assert s2.total_touches == 6
+    assert s2.distinct_authors == 2
+    assert s2.recent_switches == 5
+    assert approx(s2.entropy, 1.0, 0.001)
+    assert approx(s2.contention, 1.0, 0.001)
+    assert s2.contention > s1.contention && s1.contention > s0.contention
+
+    // Earlier commit cutoff excludes later touches on file 1 (commit 8 by author 3).
+    let early = AuthorStats.from_deltas(3, deltas, 7)
+    assert early.for_file(1).distinct_authors == 1
+    assert approx(early.for_file(1).contention, 0.0, 0.0001)
+}
+
+test "author stats carry history across renames" {
+    let deltas: Vec<strata.CommitDelta> = [
+        delta(0, 4, [add_change(0, 30)]),
+        delta(1, 4, [mod_change(0, 40)]),
+        delta(2, 7, [rename_change(0, 1, 40)]),
+    ]
+    let stats = AuthorStats.from_deltas(2, deltas, 2)
+    let renamed = stats.for_file(1)
+    assert renamed.primary_author_id == 4
+    assert renamed.total_touches == 3
+    assert renamed.distinct_authors == 2
+    assert renamed.recent_switches == 1
+    assert renamed.contention > 0.0
+}
+
+// ---------------------------------------------------------------------------------------------
+// Feature normalization & deterministic k-means clustering
+// ---------------------------------------------------------------------------------------------
+
+test "feature matrix normalizes each column into [0, 1] and zeros constant columns" {
+    let deltas: Vec<strata.CommitDelta> = [
+        delta(0, 0, [add_change(0, 10), add_change(1, 100), add_change(2, 1000)]),
+        delta(1, 1, [mod_change(1, 120), mod_change(2, 1200)]),
+        delta(2, 2, [mod_change(2, 1400)]),
+    ]
+    let coupling = strata.coupling.CouplingGraph.from_deltas(3, deltas, strata.coupling.CouplingConfig.default())
+    let authors = AuthorStats.from_deltas(3, deltas, 2)
+    let state = strata.CommitState {
+        commit_ix: 2,
+        entries: [
+            entry(0, 10, 320, 1, 0),
+            entry(1, 120, 3840, 5, 1),
+            entry(2, 0, 40000, 20, 2), // binary fallback loc = 1000
+        ],
+    }
+
+    let mat = build_feature_matrix(state, coupling, authors)
+    assert mat.len() == 3 * FEATURE_DIMS
+
+    for v in mat {
+        assert std.f32.is_finite(v) && v >= 0.0 && v <= 1.0
+    }
+
+    // Churn, LOC, and author_count vary strictly across the 3 files -> min 0.0, max 1.0.
+    for d in [0u64, 1u64, 3u64] {
+        let lo = mat[d]
+        let hi = mat[d]
+        for row in 1..3u64 {
+            let v = mat[row * FEATURE_DIMS + d]
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+        assert approx(lo, 0.0, 0.0001)
+        assert approx(hi, 1.0, 0.0001)
+    }
+
+    // Constant column check: all files identical -> every feature is 0.0.
+    let same_state = strata.CommitState {
+        commit_ix: 0,
+        entries: [
+            entry(0, 50, 1600, 2, 0),
+            entry(1, 50, 1600, 2, 0),
+        ],
+    }
+    let empty_coupling = strata.coupling.CouplingGraph.from_deltas(2, [], strata.coupling.CouplingConfig.default())
+    let flat_authors = AuthorStats.from_deltas(2, [delta(0, 0, [add_change(0, 50), add_change(1, 50)])], 0)
+    let flat_mat = build_feature_matrix(same_state, empty_coupling, flat_authors)
+    assert flat_mat.len() == 2 * FEATURE_DIMS
+    for v in flat_mat {
+        assert approx(v, 0.0, 0.0001)
+    }
+}
+
+test "seeded kmeans clustering is deterministic and separates distinct file archetypes" {
+    // Two well-separated archetypes:
+    //   files 0, 1, 2: small, low churn, uncoupled, single author
+    //   files 3, 4, 5: large, high churn, strongly coupled together, multi-author
+    let deltas: Vec<strata.CommitDelta> = [
+        delta(0, 0, [add_change(0, 10)]),
+        delta(1, 0, [add_change(1, 12)]),
+        delta(2, 0, [add_change(2, 15)]),
+        delta(3, 1, [add_change(3, 800), add_change(4, 900), add_change(5, 1000)]),
+        delta(4, 2, [mod_change(3, 850), mod_change(4, 950), mod_change(5, 1050)]),
+        delta(5, 3, [mod_change(3, 900), mod_change(4, 1000), mod_change(5, 1100)]),
+        delta(6, 4, [mod_change(3, 950), mod_change(4, 1050), mod_change(5, 1150)]),
+    ]
+    let coupling = strata.coupling.CouplingGraph.from_deltas(7, deltas, strata.coupling.CouplingConfig.default())
+    let authors = AuthorStats.from_deltas(7, deltas, 6)
+    // File 6 is not live in state (deleted/future) -> should get NO_CLUSTER.
+    let state = strata.CommitState {
+        commit_ix: 6,
+        entries: [
+            entry(0, 10, 320, 1, 0),
+            entry(1, 12, 384, 1, 0),
+            entry(2, 15, 480, 1, 0),
+            entry(3, 950, 30400, 40, 4),
+            entry(4, 1050, 33600, 45, 4),
+            entry(5, 1150, 36800, 50, 4),
+        ],
+    }
+
+    let cfg = ClusterConfig { k: 2, seed: DEFAULT_CLUSTER_SEED, max_iter: 64 }
+    let c1 = ClusterMap.build_with(7, state, coupling, authors, cfg)
+    let c2 = ClusterMap.build_with(7, state, coupling, authors, cfg)
+
+    assert c1.k == 2
+    assert c1.assignments == c2.assignments
+    assert c1.counts == c2.counts
+    assert c1.centroids == c2.centroids
+    assert c1.inertia == c2.inertia
+    assert c1.cluster_of(6) is .None
+
+    let .Some(g_small) = c1.cluster_of(0) else { assert false; return }
+    let .Some(g_large) = c1.cluster_of(3) else { assert false; return }
+    assert g_small != g_large
+    assert c1.cluster_of(1) == .Some(g_small)
+    assert c1.cluster_of(2) == .Some(g_small)
+    assert c1.cluster_of(4) == .Some(g_large)
+    assert c1.cluster_of(5) == .Some(g_large)
+}
+
+test "cluster map handles empty and single-file commit states cleanly" {
+    let empty_coupling = strata.coupling.CouplingGraph.from_deltas(2, [], strata.coupling.CouplingConfig.default())
+    let empty_authors = AuthorStats.from_deltas(2, [], 0)
+    let empty_state = strata.CommitState { commit_ix: 0, entries: [] }
+    let cm0 = ClusterMap.build(2, empty_state, empty_coupling, empty_authors)
+    assert cm0.k == 0
+    assert cm0.cluster_of(0) is .None
+
+    let one_state = strata.CommitState { commit_ix: 0, entries: [entry(0, 20, 640, 1, 0)] }
+    let cm1 = ClusterMap.build(2, one_state, empty_coupling, empty_authors)
+    assert cm1.k == 1
+    assert cm1.cluster_of(0) == .Some(0u32)
+    assert cm1.cluster_of(1) is .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Authors & Clusters lens coloring and zero-alloc render
+// ---------------------------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn render_warm_with(
+    mut buf: strata.render.SceneBuffers,
+    layout: strata.layout.CityLayout,
+    state: strata.CommitState,
+    paths: [str],
+    authors: [FileAuthorStats],
+    clusters: [u32],
+    params: strata.render.SceneParams,
+) -> strata.render.RenderStats {
+    strata.render.render_scene_with(mut buf, layout, state, paths, authors, clusters, params)
+}
+
+test "authors and clusters lens palettes produce distinct colors and contention glow" {
+    let a0 = strata.lens.author_palette_rgb(0)
+    let a1 = strata.lens.author_palette_rgb(1)
+    let a2 = strata.lens.author_palette_rgb(2)
+    assert a0 != a1 && a1 != a2 && a0 != a2
+
+    // Low contention preserves pure author tint; high contention blends toward glow and increases luma.
+    let calm = strata.lens.author_rgb(0, 0.1)
+    let hot = strata.lens.author_rgb(0, 0.95)
+    assert calm == a0
+    assert hot != a0
+    assert hot.luma() > calm.luma()
+
+    // Contention face glow brightens roof faces while leaving low-contention shades untouched.
+    let base_shades = strata.lens.shade_faces(a0)
+    assert strata.lens.apply_contention_glow(base_shades, 0.2) == base_shades
+    let glow_shades = strata.lens.apply_contention_glow(base_shades, 0.95)
+    assert glow_shades.top_back.luma() > base_shades.top_back.luma()
+
+    // Cluster palette produces distinct colors and fallback for NO_CLUSTER.
+    let c0 = strata.lens.cluster_rgb(0)
+    let c1 = strata.lens.cluster_rgb(1)
+    let c2 = strata.lens.cluster_rgb(2)
+    assert c0 != c1 && c1 != c2 && c0 != c2
+    assert strata.lens.cluster_rgb(NO_CLUSTER) == strata.lens.Rgb.hex(strata.lens.UNKNOWN_CLUSTER_RGB)
+}
+
+test "render_scene_with renders authors and clusters lenses with zero warm allocations" {
+    let paths: Vec<str> = ["src/a.blood", "src/b.blood", "src/c.blood", "src/d.blood"]
+    let peaks: Vec<strata.FilePeak> = [
+        strata.FilePeak { lines: 40, bytes: 1200 },
+        strata.FilePeak { lines: 80, bytes: 2400 },
+        strata.FilePeak { lines: 120, bytes: 3600 },
+        strata.FilePeak { lines: 200, bytes: 6000 },
+    ]
+    let layout = strata.layout.build_layout_from_files(paths, peaks, 400.0, 400.0)
+    let state = strata.CommitState {
+        commit_ix: 10,
+        entries: [
+            entry(0, 40, 1200, 1, 0),
+            entry(1, 80, 2400, 5, 1),
+            entry(2, 120, 3600, 12, 2),
+            entry(3, 200, 6000, 25, 0),
+        ],
+    }
+    let authors: Vec<FileAuthorStats> = [
+        FileAuthorStats { primary_author_id: 0, total_touches: 1, distinct_authors: 1, recent_switches: 0, entropy: 0.0, contention: 0.0 },
+        FileAuthorStats { primary_author_id: 1, total_touches: 5, distinct_authors: 2, recent_switches: 4, entropy: 0.95, contention: 0.92 },
+        FileAuthorStats { primary_author_id: 2, total_touches: 3, distinct_authors: 1, recent_switches: 0, entropy: 0.0, contention: 0.0 },
+        FileAuthorStats { primary_author_id: 0, total_touches: 8, distinct_authors: 3, recent_switches: 6, entropy: 0.9, contention: 0.88 },
+    ]
+    let clusters: Vec<u32> = [0, 1, 0, 1]
+
+    let cam = strata.iso.Camera.default()
+    cam.center_on(200.0, 200.0)
+    let buf = strata.render.SceneBuffers.with_capacity(8, 8)
+    let p_authors = strata.render.SceneParams { cam, viewport_w: 1200.0, viewport_h: 800.0, lens: .Authors }
+    let first = strata.render.render_scene_with(mut buf, layout, state, paths, authors, clusters, p_authors)
+    assert first.visible_buildings == 4
+
+    let warm_a = render_warm_with(mut buf, layout, state, paths, authors, clusters, p_authors)
+    assert warm_a == first
+
+    let p_clusters = strata.render.SceneParams { cam, viewport_w: 1200.0, viewport_h: 800.0, lens: .Clusters }
+    let warm_c = render_warm_with(mut buf, layout, state, paths, authors, clusters, p_clusters)
+    assert warm_c.visible_buildings == 4
+}
+
+// ---------------------------------------------------------------------------------------------
+// Headless lens switching & lazy caching in strata.app
+// ---------------------------------------------------------------------------------------------
+
+priv fn send(mut m: strata.app.Model, move msg: strata.app.Msg) -> ui.Cmds<strata.app.Msg> needs { std.sys.Fs } {
+    let cmds = ui.Cmds.new<strata.app.Msg>()
+    strata.app.update(mut m, move msg, mut cmds)
+    cmds
+}
+
+test "headless lens switching covers all four lenses and lazily caches per commit" {
+    provide { std.sys.SystemFs } {
+        let (vw, vh) = strata.app.viewport_for(strata.app.WINDOW_W, strata.app.WINDOW_H)
+        let m = strata.app.load(".", vw, vh)?
+
+        // Starts on Churn Fire: neither author stats nor clusters have been computed yet.
+        assert m.lens == strata.lens.LensKind.ChurnFire
+        assert m.author_stats_builds == 0
+        assert m.cluster_builds == 0
+        assert strata.app.LENS_LABELS.len() == 4
+
+        // Switch to Language: still no author/cluster work.
+        let _ = send(mut m, .SetLens(1))
+        assert m.lens == strata.lens.LensKind.Language
+        assert m.author_stats_builds == 0
+        assert m.cluster_builds == 0
+
+        // Switch to Authors: computes author_stats once, not clusters.
+        let _ = send(mut m, .SetLens(2))
+        assert m.lens == strata.lens.LensKind.Authors
+        assert strata.app.lens_index(m.lens) == 2
+        assert m.author_stats_builds == 1
+        assert m.cluster_builds == 0
+
+        // Panning and zooming on Authors must NOT recompute author_stats.
+        m.pan(24.0, -16.0)
+        assert m.sync_scene()
+        m.zoom_at(vw * 0.5, vh * 0.5, 1.15)
+        assert m.sync_scene()
+        assert m.author_stats_builds == 1
+        assert m.cluster_builds == 0
+
+        // Switch to Clusters on the same commit: reuses author_stats, computes clusters once.
+        let _ = send(mut m, .SetLens(3))
+        assert m.lens == strata.lens.LensKind.Clusters
+        assert strata.app.lens_index(m.lens) == 3
+        assert m.author_stats_builds == 1
+        assert m.cluster_builds == 1
+        let .Some(cm) = m.clusters else { assert false; return }
+        assert cm.commit_ix == m.state.commit_ix
+        assert cm.k >= 1
+
+        // Headless frame renders cleanly on Clusters lens and panning does NOT recompute clusters.
+        let w = ui.Scene.open<strata.app.Msg>(256, strata.app.WINDOW_W, strata.app.WINDOW_H)
+        w.prefer(.Instant)
+        let fake = ui.FakeShell {}
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+        assert fake.presented > 0
+        assert w.slab.shown.tris.len() >= m.stats.total_tris
+
+        m.pan(-12.0, 10.0)
+        assert m.sync_scene()
+        assert m.author_stats_builds == 1
+        assert m.cluster_builds == 1
+
+        // Scrubbing to an earlier commit while on Clusters recomputes both caches once.
+        if m.timeline.len() > 1 {
+            let before = m.state.commit_ix
+            let _ = send(mut m, .Scrub(.StepBack))
+            assert m.state.commit_ix + 1 == before
+            assert m.author_stats_builds == 2
+            assert m.cluster_builds == 2
+        }
+    }
+}

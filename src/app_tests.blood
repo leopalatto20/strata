@@ -284,7 +284,7 @@ test "lens switching flips between churn fire and language and re-renders" {
         let _ = send(mut m, Msg.SetLens(0))
         assert m.lens == strata.lens.LensKind.ChurnFire
         assert lens_index(m.lens) == 0 && lens_from_index(1) == strata.lens.LensKind.Language
-        assert LENS_LABELS.len() == 2
+        assert LENS_LABELS.len() == 4
     }
 }
 

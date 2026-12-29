@@ -59,6 +59,10 @@ pub enum LensKind {
     ChurnFire
     /// Color by file language, from the path's extension.
     Language
+    /// Tint by primary author, with a contention glow on high-contention files.
+    Authors
+    /// Color by k-means feature cluster ID.
+    Clusters
 }
 
 /// Returns the default lens (`ChurnFire`).
@@ -327,6 +331,111 @@ pub fn language_rgb(path: str) -> Rgb {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Authors
+// ---------------------------------------------------------------------------------------------
+
+/// Contention threshold above which the Authors lens applies a high-contention glow.
+pub const CONTENTION_THRESHOLD: f32 = 0.35
+
+/// Warm incandescent gold-amber glow accent blended onto high-contention files.
+pub const CONTENTION_GLOW_RGB: u32 = 0xFFE680
+
+/// Maximum fraction of `CONTENTION_GLOW_RGB` mixed into the base author tint at contention `1.0`.
+priv const MAX_CONTENTION_MIX: f32 = 0.62
+
+/// Distinct stable dark-mode palette for primary author tinting (12 hues).
+priv const AUTHOR_PALETTE: [u32; 12] = [
+    0x38BDF8, // sky
+    0xF472B6, // pink
+    0x34D399, // emerald
+    0xA78BFA, // violet
+    0xFB923C, // orange
+    0x2DD4BF, // teal
+    0xF87171, // coral red
+    0x60A5FA, // blue
+    0xA3E635, // lime
+    0xE879F9, // fuchsia
+    0xFBBF24, // amber
+    0x818CF8, // indigo
+]
+
+/// Stable base color for `author_id` from the Authors palette.
+pub fn author_palette_rgb(author_id: u32) -> Rgb {
+    let ix = author_id.to_u64() % AUTHOR_PALETTE.len()
+    Rgb.hex(AUTHOR_PALETTE[ix])
+}
+
+/// Normalized contention glow strength in `[0.0, 1.0]` above `CONTENTION_THRESHOLD`.
+pub fn contention_glow_factor(contention: f32) -> f32 {
+    let c = clamp01(contention)
+    if c <= CONTENTION_THRESHOLD {
+        return 0.0
+    }
+    clamp01((c - CONTENTION_THRESHOLD) / (1.0 - CONTENTION_THRESHOLD))
+}
+
+/// Authors lens color for a file owned primarily by `primary_author_id` with `contention` in `[0, 1]`.
+///
+/// Low-contention files keep their pure primary author tint; high-contention files blend toward
+/// `CONTENTION_GLOW_RGB` so multi-author hotspots visibly glow.
+pub fn author_rgb(primary_author_id: u32, contention: f32) -> Rgb {
+    let base = author_palette_rgb(primary_author_id)
+    let glow = contention_glow_factor(contention)
+    if glow <= 0.0 {
+        return base
+    }
+    Rgb.mix(base, Rgb.hex(CONTENTION_GLOW_RGB), glow * MAX_CONTENTION_MIX)
+}
+
+/// Applies an extra luminous roof accent to `shades` for high-contention files under the Authors lens.
+pub fn apply_contention_glow(shades: FaceShades, contention: f32) -> FaceShades {
+    let glow = contention_glow_factor(contention)
+    if glow <= 0.0 {
+        return shades
+    }
+    let accent = Rgb.hex(CONTENTION_GLOW_RGB)
+    let roof_mix = glow * 0.42
+    let rim_mix = glow * 0.22
+    FaceShades {
+        top_back: Rgb.mix(shades.top_back, accent, roof_mix),
+        top_side: Rgb.mix(shades.top_side, accent, roof_mix),
+        top_front: Rgb.mix(shades.top_front, accent, roof_mix),
+        left_top: Rgb.mix(shades.left_top, accent, rim_mix),
+        left_base: shades.left_base,
+        right_top: Rgb.mix(shades.right_top, accent, rim_mix),
+        right_base: shades.right_base,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Clusters
+// ---------------------------------------------------------------------------------------------
+
+/// Fallback color when a building has no assigned cluster (`std.u32.MAX`).
+pub const UNKNOWN_CLUSTER_RGB: u32 = UNKNOWN_LANG_RGB
+
+/// Distinct stable dark-mode palette for k-means cluster coloring (8 high-contrast hues).
+priv const CLUSTER_PALETTE: [u32; 8] = [
+    0x38BDF8, // cyan
+    0x34D399, // emerald
+    0xFBBF24, // amber
+    0xFB7185, // rose
+    0xA78BFA, // violet
+    0xFB923C, // tangerine
+    0xA3E635, // lime
+    0xE879F9, // magenta
+]
+
+/// Clusters lens color for `cluster_id` (`std.u32.MAX` maps to `UNKNOWN_CLUSTER_RGB`).
+pub fn cluster_rgb(cluster_id: u32) -> Rgb {
+    if cluster_id == std.u32.MAX {
+        return Rgb.hex(UNKNOWN_CLUSTER_RGB)
+    }
+    let ix = cluster_id.to_u64() % CLUSTER_PALETTE.len()
+    Rgb.hex(CLUSTER_PALETTE[ix])
+}
+
+// ---------------------------------------------------------------------------------------------
 // Height
 // ---------------------------------------------------------------------------------------------
 
@@ -424,6 +533,9 @@ pub fn apply_emphasis(c: Rgb, e: Emphasis) -> Rgb {
 }
 
 /// Base color of a building under `lens` before shading and emphasis.
+///
+/// For `Authors` and `Clusters`, prefer `lens_rgb_for` which supplies the file's primary author,
+/// contention score, and cluster ID.
 pub fn lens_rgb(
     lens: LensKind,
     path: str,
@@ -431,9 +543,26 @@ pub fn lens_rgb(
     commit_ix: u64,
     decay: f32,
 ) -> Rgb {
+    lens_rgb_for(lens, path, last_touched_commit, commit_ix, decay, 0, 0.0, std.u32.MAX)
+}
+
+/// Base color of a building under any `lens` (including `Authors` and `Clusters`) before shading
+/// and emphasis.
+pub fn lens_rgb_for(
+    lens: LensKind,
+    path: str,
+    last_touched_commit: u64,
+    commit_ix: u64,
+    decay: f32,
+    primary_author_id: u32,
+    contention: f32,
+    cluster_id: u32,
+) -> Rgb {
     match lens {
         .ChurnFire => churn_rgb(last_touched_commit, commit_ix, decay)
         .Language => language_rgb(path)
+        .Authors => author_rgb(primary_author_id, contention)
+        .Clusters => cluster_rgb(cluster_id)
     }
 }
 
