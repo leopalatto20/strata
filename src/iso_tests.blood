@@ -1,0 +1,364 @@
+namespace strata.iso
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn quad_center(q: Quad) -> Vec2 {
+    Vec2 {
+        x: (q.a.x + q.b.x + q.c.x + q.d.x) * 0.25,
+        y: (q.a.y + q.b.y + q.c.y + q.d.y) * 0.25
+    }
+}
+
+test "unproject_ground round-trips project on ground plane across pans, zooms, and coordinates" {
+    let cameras = [
+        Camera.default(),
+        Camera.new(120.0, -75.0, 1.0),
+        Camera.new(-340.5, 215.25, 0.25),
+        Camera.new(42.0, 88.0, 2.5),
+        Camera.new(-15.0, -64.0, 12.0)
+    ]
+    let viewports = [
+        Vec2.new(800.0, 600.0),
+        Vec2.new(1440.0, 900.0),
+        Vec2.new(1920.0, 1080.0)
+    ]
+    let points = [
+        Vec2.new(0.0, 0.0),
+        Vec2.new(1.0, 0.0),
+        Vec2.new(0.0, 1.0),
+        Vec2.new(12.5, -7.25),
+        Vec2.new(-48.0, -19.5),
+        Vec2.new(123.75, 89.125),
+        Vec2.new(-250.0, 310.0)
+    ]
+
+    for cam in cameras {
+        for vp in viewports {
+            for pt in points {
+                let screen = project(cam, vp.x, vp.y, pt.x, pt.y, 0.0)
+                let back = unproject_ground(cam, vp.x, vp.y, screen.x, screen.y)
+                assert approx_eq(back.x, pt.x, 0.001)
+                assert approx_eq(back.y, pt.y, 0.001)
+            }
+        }
+    }
+}
+
+test "elevation lifts projected screen y without shifting screen x" {
+    let cam = Camera.new(30.0, -20.0, 2.0)
+    let base = project(cam, 1280.0, 720.0, 5.0, 3.0, 0.0)
+    let lifted = project_vec3(cam, 1280.0, 720.0, Vec3.new(5.0, 3.0, 10.0))
+    assert approx_eq(lifted.x, base.x, 0.0001)
+    assert approx_eq(lifted.y, base.y - 10.0 * ISO_Z_SCALE * cam.zoom, 0.0001)
+}
+
+test "pan_by_screen shifts projected screen coordinates by exact screen delta" {
+    let cam = Camera.new(10.0, 20.0, 1.75)
+    let before = project(cam, 1000.0, 700.0, 8.0, -4.0, 3.0)
+    cam.pan_by_screen(45.5, -18.25)
+    let after = project(cam, 1000.0, 700.0, 8.0, -4.0, 3.0)
+    assert approx_eq(after.x, before.x + 45.5, 0.0005)
+    assert approx_eq(after.y, before.y - 18.25, 0.0005)
+}
+
+test "center_on places target ground point at viewport center" {
+    let cam = Camera.new(150.0, -90.0, 2.5)
+    cam.center_on(18.0, -6.5)
+    let s = project(cam, 1200.0, 800.0, 18.0, -6.5, 0.0)
+    assert approx_eq(s.x, 600.0, 0.0005)
+    assert approx_eq(s.y, 400.0, 0.0005)
+}
+
+test "zoom_at keeps world point under cursor fixed on screen" {
+    let vw: f32 = 1280.0
+    let vh: f32 = 720.0
+    let cursors = [
+        Vec2.new(640.0, 360.0),
+        Vec2.new(180.0, 120.0),
+        Vec2.new(1120.0, 610.0),
+        Vec2.new(95.5, 680.25)
+    ]
+    let factors: [f32; 4] = [1.5, 0.5, 3.25, 0.2]
+
+    for cursor in cursors {
+        for factor in factors {
+            let cam = Camera.new(85.0, -42.0, 1.4)
+            let world_before = unproject_ground(cam, vw, vh, cursor.x, cursor.y)
+            cam.zoom_at(cursor.x, cursor.y, vw, vh, factor, 0.2, 8.0)
+            let screen_after = project(cam, vw, vh, world_before.x, world_before.y, 0.0)
+            assert approx_eq(screen_after.x, cursor.x, 0.001)
+            assert approx_eq(screen_after.y, cursor.y, 0.001)
+        }
+    }
+}
+
+test "zoom_at respects min and max zoom bounds and remains cursor-invariant when clamped" {
+    let vw: f32 = 1000.0
+    let vh: f32 = 600.0
+    let cursor = Vec2.new(275.0, 440.0)
+
+    let cam = Camera.new(-30.0, 55.0, 2.0)
+    let w0 = unproject_ground(cam, vw, vh, cursor.x, cursor.y)
+
+    // Zoom past max_zoom = 4.0 -> clamps to 4.0 while preserving cursor point
+    cam.zoom_at(cursor.x, cursor.y, vw, vh, 5.0, 0.5, 4.0)
+    assert approx_eq(cam.zoom, 4.0, 0.0001)
+    let s1 = project(cam, vw, vh, w0.x, w0.y, 0.0)
+    assert approx_eq(s1.x, cursor.x, 0.001)
+    assert approx_eq(s1.y, cursor.y, 0.001)
+
+    // Zooming in again at max_zoom leaves camera completely unchanged
+    let pan_x_at_max = cam.pan_x
+    let pan_y_at_max = cam.pan_y
+    cam.zoom_at(cursor.x, cursor.y, vw, vh, 2.0, 0.5, 4.0)
+    assert cam.zoom == 4.0
+    assert cam.pan_x == pan_x_at_max
+    assert cam.pan_y == pan_y_at_max
+
+    // Zoom past min_zoom = 0.5 -> clamps to 0.5 while preserving cursor point
+    cam.zoom_at(cursor.x, cursor.y, vw, vh, 0.01, 0.5, 4.0)
+    assert approx_eq(cam.zoom, 0.5, 0.0001)
+    let s2 = project(cam, vw, vh, w0.x, w0.y, 0.0)
+    assert approx_eq(s2.x, cursor.x, 0.001)
+    assert approx_eq(s2.y, cursor.y, 0.001)
+}
+
+test "hit_prism_face distinguishes top, left, and right faces and rejects outside points" {
+    let cam = Camera.new(25.0, -15.0, 10.0)
+    let vw: f32 = 800.0
+    let vh: f32 = 600.0
+    let prism = Prism {
+        file_id: 7,
+        district_id: 1,
+        x: 2.0,
+        y: 3.0,
+        w: 4.0,
+        h: 4.0,
+        height: 6.0
+    }
+    let faces = project_prism_faces(cam, vw, vh, prism)
+    let top_pt = quad_center(faces.top)
+    let left_pt = quad_center(faces.left)
+    let right_pt = quad_center(faces.right)
+
+    assert hit_prism_face(cam, vw, vh, top_pt.x, top_pt.y, prism) == .Some(.Top)
+    assert hit_prism_face(cam, vw, vh, left_pt.x, left_pt.y, prism) == .Some(.Left)
+    assert hit_prism_face(cam, vw, vh, right_pt.x, right_pt.y, prism) == .Some(.Right)
+
+    let prisms = [prism]
+    let districts: Vec<DistrictPad> = []
+    assert hit_test(cam, vw, vh, top_pt.x, top_pt.y, prisms, districts) == .Some(.Building(7))
+    assert hit_test(cam, vw, vh, left_pt.x, left_pt.y, prisms, districts) == .Some(.Building(7))
+    assert hit_test(cam, vw, vh, right_pt.x, right_pt.y, prisms, districts) == .Some(.Building(7))
+
+    // Points clearly outside the silhouette above top-back and below bottom-front miss
+    let above_top = Vec2.new(faces.top.a.x, faces.top.a.y - 2.0)
+    let below_front = Vec2.new(faces.left.c.x, faces.left.c.y + 2.0)
+    let left_of_left = Vec2.new(faces.left.d.x - 2.0, faces.left.d.y)
+    let right_of_right = Vec2.new(faces.right.c.x + 2.0, faces.right.c.y)
+
+    assert hit_prism_face(cam, vw, vh, above_top.x, above_top.y, prism) == .None
+    assert hit_prism_face(cam, vw, vh, below_front.x, below_front.y, prism) == .None
+    assert hit_prism_face(cam, vw, vh, left_of_left.x, left_of_left.y, prism) == .None
+    assert hit_prism_face(cam, vw, vh, right_of_right.x, right_of_right.y, prism) == .None
+}
+
+test "zero-height prism hits top face and rejects collinear exterior points" {
+    let cam = Camera.new(0.0, 0.0, 10.0)
+    let vw: f32 = 800.0
+    let vh: f32 = 600.0
+    let flat = Prism {
+        file_id: 99,
+        district_id: 2,
+        x: 0.0,
+        y: 0.0,
+        w: 4.0,
+        h: 4.0,
+        height: 0.0
+    }
+    let faces = project_prism_faces(cam, vw, vh, flat)
+    let center = quad_center(faces.top)
+    assert hit_prism_face(cam, vw, vh, center.x, center.y, flat) == .Some(.Top)
+
+    // Collinear extension along the degenerate left face edge must not register a hit
+    let ext = Vec2.new(
+        faces.left.a.x + (faces.left.b.x - faces.left.a.x) * 3.0,
+        faces.left.a.y + (faces.left.b.y - faces.left.a.y) * 3.0
+    )
+    assert !hit_prism(cam, vw, vh, ext.x, ext.y, flat)
+}
+
+test "front-most prism wins over tall rear prism in overlap regardless of slice order" {
+    let cam = Camera.new(0.0, 40.0, 12.0)
+    let vw: f32 = 1000.0
+    let vh: f32 = 800.0
+
+    // Rear building is tall (height 14), front building sits closer to camera (height 3)
+    let rear = Prism {
+        file_id: 10,
+        district_id: 1,
+        x: 0.0,
+        y: 0.0,
+        w: 4.0,
+        h: 4.0,
+        height: 14.0
+    }
+    let front = Prism {
+        file_id: 20,
+        district_id: 1,
+        x: 4.0,
+        y: 4.0,
+        w: 4.0,
+        h: 4.0,
+        height: 3.0
+    }
+    assert prism_depth_key(front) > prism_depth_key(rear)
+
+    let front_faces = project_prism_faces(cam, vw, vh, front)
+    let rear_faces = project_prism_faces(cam, vw, vh, rear)
+
+    // Front building's top face overlaps the tall rear building's silhouette in screen space
+    let overlap_pt = quad_center(front_faces.top)
+    assert hit_prism(cam, vw, vh, overlap_pt.x, overlap_pt.y, rear)
+    assert hit_prism(cam, vw, vh, overlap_pt.x, overlap_pt.y, front)
+
+    let order_a = [rear, front]
+    let order_b = [front, rear]
+    let districts: Vec<DistrictPad> = []
+
+    assert hit_test(cam, vw, vh, overlap_pt.x, overlap_pt.y, order_a, districts) == .Some(.Building(20))
+    assert hit_test(cam, vw, vh, overlap_pt.x, overlap_pt.y, order_b, districts) == .Some(.Building(20))
+
+    // Upper roof of tall rear building sticks out above front building -> picks rear building
+    let rear_top_pt = quad_center(rear_faces.top)
+    assert !hit_prism(cam, vw, vh, rear_top_pt.x, rear_top_pt.y, front)
+    assert hit_test(cam, vw, vh, rear_top_pt.x, rear_top_pt.y, order_a, districts) == .Some(.Building(10))
+    assert hit_test(cam, vw, vh, rear_top_pt.x, rear_top_pt.y, order_b, districts) == .Some(.Building(10))
+}
+
+test "hit_test falls back to district pad and returns None outside everything" {
+    let cam = Camera.new(-40.0, 20.0, 8.0)
+    let vw: f32 = 1000.0
+    let vh: f32 = 700.0
+
+    let pad = DistrictPad {
+        district_id: 42,
+        x: 0.0,
+        y: 0.0,
+        w: 20.0,
+        h: 20.0
+    }
+    let building = Prism {
+        file_id: 101,
+        district_id: 42,
+        x: 2.0,
+        y: 2.0,
+        w: 4.0,
+        h: 4.0,
+        height: 5.0
+    }
+    let prisms = [building]
+    let districts = [pad]
+
+    // Point on building inside district returns Building
+    let b_faces = project_prism_faces(cam, vw, vh, building)
+    let b_top = quad_center(b_faces.top)
+    assert hit_test(cam, vw, vh, b_top.x, b_top.y, prisms, districts) == .Some(.Building(101))
+
+    // Empty ground inside district pad returns District
+    let empty_pad_pt = project(cam, vw, vh, 15.0, 15.0, 0.0)
+    assert hit_test(cam, vw, vh, empty_pad_pt.x, empty_pad_pt.y, prisms, districts) == .Some(.District(42))
+
+    // Point well outside both building and district returns None
+    let outside_pt = project(cam, vw, vh, -10.0, -10.0, 0.0)
+    assert hit_test(cam, vw, vh, outside_pt.x, outside_pt.y, prisms, districts) == .None
+
+    // Projected district quad agrees with ground-plane district hit-testing
+    let pad_quad = project_district_quad(cam, vw, vh, pad)
+    assert point_in_quad(empty_pad_pt, pad_quad)
+    assert !point_in_quad(outside_pt, pad_quad)
+    assert district_depth_key(pad) == 20.0
+}
+
+test "point_in_quad accepts both clockwise and counter-clockwise winding" {
+    let cw = Quad {
+        a: Vec2.new(0.0, 0.0),
+        b: Vec2.new(10.0, 0.0),
+        c: Vec2.new(10.0, 10.0),
+        d: Vec2.new(0.0, 10.0)
+    }
+    let ccw = Quad {
+        a: Vec2.new(0.0, 0.0),
+        b: Vec2.new(0.0, 10.0),
+        c: Vec2.new(10.0, 10.0),
+        d: Vec2.new(10.0, 0.0)
+    }
+    let inside = Vec2.new(5.0, 5.0)
+    let on_edge = Vec2.new(10.0, 5.0)
+    let outside = Vec2.new(10.1, 5.0)
+
+    assert point_in_quad(inside, cw)
+    assert point_in_quad(on_edge, cw)
+    assert !point_in_quad(outside, cw)
+
+    assert point_in_quad(inside, ccw)
+    assert point_in_quad(on_edge, ccw)
+    assert !point_in_quad(outside, ccw)
+}
+
+test "degenerate camera zoom and prism dimensions fail closed in hit_test" {
+    let zero_cam = Camera.new(0.0, 0.0, 0.0)
+    let prism = Prism { file_id: 1, district_id: 1, x: 0.0, y: 0.0, w: 4.0, h: 4.0, height: 5.0 }
+    let bad_prism = Prism { file_id: 2, district_id: 1, x: 0.0, y: 0.0, w: 4.0, h: 4.0, height: -1.0 }
+    let pad = DistrictPad { district_id: 1, x: 0.0, y: 0.0, w: 10.0, h: 10.0 }
+
+    assert hit_test(zero_cam, 800.0, 600.0, 400.0, 300.0, [prism], [pad]) == .None
+    assert !hit_prism(Camera.default(), 800.0, 600.0, 400.0, 300.0, bad_prism)
+}
+
+test "sort_prisms_back_to_front orders prisms by depth key ascending" {
+    let back = Prism { file_id: 1, district_id: 1, x: 0.0, y: 0.0, w: 2.0, h: 2.0, height: 8.0 }
+    let mid = Prism { file_id: 2, district_id: 1, x: 3.0, y: 3.0, w: 2.0, h: 2.0, height: 5.0 }
+    let front = Prism { file_id: 3, district_id: 1, x: 6.0, y: 6.0, w: 2.0, h: 2.0, height: 2.0 }
+
+    let prisms = [front, back, mid]
+    sort_prisms_back_to_front(mut prisms)
+
+    assert prisms[0].file_id == 1
+    assert prisms[1].file_id == 2
+    assert prisms[2].file_id == 3
+
+    let vec_prisms: Vec<Prism> = [mid, front, back]
+    let len = vec_prisms.len()
+    sort_prisms_back_to_front(mut vec_prisms.items.slice_mut(0, len))
+    assert vec_prisms[0].file_id == 1
+    assert vec_prisms[1].file_id == 2
+    assert vec_prisms[2].file_id == 3
+}
+
+test "three overlapping prisms in diagonal stack pick front over mid over back" {
+    let cam = Camera.new(0.0, 60.0, 12.0)
+    let vw: f32 = 1000.0
+    let vh: f32 = 800.0
+
+    let back = Prism { file_id: 1, district_id: 1, x: 0.0, y: 0.0, w: 4.0, h: 4.0, height: 18.0 }
+    let mid = Prism { file_id: 2, district_id: 1, x: 3.0, y: 3.0, w: 4.0, h: 4.0, height: 10.0 }
+    let front = Prism { file_id: 3, district_id: 1, x: 6.0, y: 6.0, w: 4.0, h: 4.0, height: 3.0 }
+
+    let prisms = [back, front, mid]
+    let districts: Vec<DistrictPad> = []
+
+    let front_top = quad_center(project_prism_faces(cam, vw, vh, front).top)
+    let mid_top = quad_center(project_prism_faces(cam, vw, vh, mid).top)
+    let back_top = quad_center(project_prism_faces(cam, vw, vh, back).top)
+
+    // Verify overlaps exist so the test actually exercises depth disambiguation
+    assert hit_prism(cam, vw, vh, front_top.x, front_top.y, mid)
+    assert hit_prism(cam, vw, vh, mid_top.x, mid_top.y, back)
+
+    assert hit_test(cam, vw, vh, front_top.x, front_top.y, prisms, districts) == .Some(.Building(3))
+    assert hit_test(cam, vw, vh, mid_top.x, mid_top.y, prisms, districts) == .Some(.Building(2))
+    assert hit_test(cam, vw, vh, back_top.x, back_top.y, prisms, districts) == .Some(.Building(1))
+}

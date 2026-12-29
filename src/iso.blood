@@ -1,0 +1,468 @@
+namespace strata.iso
+
+/// Horizontal scale factor for 2:1 isometric projection (`iso_x = (wx - wy) * ISO_X_SCALE`).
+pub const ISO_X_SCALE: f32 = 1.0
+
+/// Vertical ground-plane scale factor for 2:1 isometric projection (`iso_y = (wx + wy) * ISO_Y_SCALE - wz * ISO_Z_SCALE`).
+pub const ISO_Y_SCALE: f32 = 0.5
+
+/// Vertical elevation scale factor for 2:1 isometric projection.
+pub const ISO_Z_SCALE: f32 = 1.0
+
+/// Minimum positive zoom permitted by camera clamping.
+priv const MIN_VALID_ZOOM: f32 = 0.0001
+
+/// Minimum doubled screen-space quad area required for a quad to be considered non-degenerate.
+priv const MIN_QUAD_AREA2: f32 = 0.000001
+
+/// 2D point or vector in screen space or ground-plane world space.
+@derive(Copy, Show)
+pub struct Vec2 {
+    pub x: f32
+    pub y: f32
+}
+
+/// Constructs a 2D vector.
+pub fn Vec2.new(x: f32, y: f32) -> Vec2 {
+    Vec2 { x, y }
+}
+
+/// 3D point or vector in isometric world space (`x`, `y` on ground plane, `z` upward).
+@derive(Copy, Show)
+pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// Constructs a 3D vector.
+pub fn Vec3.new(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+/// Convex screen-space quadrilateral with vertices in perimeter order.
+@derive(Copy, Show)
+pub struct Quad {
+    pub a: Vec2
+    pub b: Vec2
+    pub c: Vec2
+    pub d: Vec2
+}
+
+/// The three visible screen-space faces of an axis-aligned isometric prism.
+///
+/// - `top`: roof face at `z = height`
+/// - `left`: south-west vertical face at `y = y + h`
+/// - `right`: south-east vertical face at `x = x + w`
+@derive(Show)
+pub struct PrismFaces {
+    pub top: Quad
+    pub left: Quad
+    pub right: Quad
+}
+
+/// 2.5D isometric camera defined by screen-space pan offset (in pixels from viewport center)
+/// and uniform scale (`zoom > 0`).
+@derive(Copy, Show)
+pub struct Camera {
+    pub pan_x: f32
+    pub pan_y: f32
+    pub zoom: f32
+}
+
+/// Returns the default centered camera with unit zoom.
+pub fn Camera.default() -> Camera {
+    Camera { pan_x: 0.0, pan_y: 0.0, zoom: 1.0 }
+}
+
+/// Constructs a camera with explicit pan and zoom.
+pub fn Camera.new(pan_x: f32, pan_y: f32, zoom: f32) -> Camera {
+    Camera { pan_x, pan_y, zoom }
+}
+
+/// Translates the camera by a screen-space drag delta `(dx, dy)` in pixels.
+pub fn Camera.pan_by_screen(mut cam: Camera, dx: f32, dy: f32) {
+    cam.pan_x += dx
+    cam.pan_y += dy
+}
+
+/// Centers the camera so ground-plane world point `(wx, wy, 0)` projects to the viewport center.
+pub fn Camera.center_on(mut cam: Camera, wx: f32, wy: f32) {
+    let iso_x = (wx - wy) * ISO_X_SCALE
+    let iso_y = (wx + wy) * ISO_Y_SCALE
+    cam.pan_x = -iso_x * cam.zoom
+    cam.pan_y = -iso_y * cam.zoom
+}
+
+/// Zooms the camera by `factor`, clamped to `[min_zoom, max_zoom]`, while keeping
+/// the ground-plane world point under `(screen_x, screen_y)` fixed at those exact
+/// screen coordinates.
+pub fn Camera.zoom_at(
+    mut cam: Camera,
+    screen_x: f32,
+    screen_y: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    factor: f32,
+    min_zoom: f32,
+    max_zoom: f32
+) {
+    if cam.zoom <= 0.0 || factor <= 0.0 {
+        return
+    }
+    let raw_lo = std.f32.min(min_zoom, max_zoom)
+    let raw_hi = std.f32.max(min_zoom, max_zoom)
+    let lo = std.f32.max(raw_lo, MIN_VALID_ZOOM)
+    let hi = std.f32.max(raw_hi, lo)
+    let new_zoom = std.f32.clamp(cam.zoom * factor, lo, hi)
+    if new_zoom == cam.zoom {
+        return
+    }
+    let rel_x = screen_x - viewport_w * 0.5
+    let rel_y = screen_y - viewport_h * 0.5
+    let scale = new_zoom / cam.zoom
+    cam.pan_x = rel_x - (rel_x - cam.pan_x) * scale
+    cam.pan_y = rel_y - (rel_y - cam.pan_y) * scale
+    cam.zoom = new_zoom
+}
+
+/// Axis-aligned rectangular building prism standing on `z = 0` with footprint
+/// `[x, x + w] x [y, y + h]` and extrusion height `height >= 0`.
+@derive(Copy, Show)
+pub struct Prism {
+    pub file_id: u32
+    pub district_id: u32
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub height: f32
+}
+
+/// Axis-aligned ground-plane district pad covering `[x, x + w] x [y, y + h]` at `z = 0`.
+@derive(Copy, Show)
+pub struct DistrictPad {
+    pub district_id: u32
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// Identifies which visible face of an isometric prism was hit.
+@derive(Copy, Eq, Show)
+pub enum PrismFace {
+    Top
+    Left
+    Right
+}
+
+/// Result of a screen-space hit-test against prisms and district pads.
+@derive(Copy, Eq, Show)
+pub enum HitTarget {
+    Building(u32)
+    District(u32)
+}
+
+/// Projects world point `(wx, wy, wz)` into 2D screen coordinates using 2:1 isometric projection.
+pub fn project(
+    cam: Camera,
+    viewport_w: f32,
+    viewport_h: f32,
+    wx: f32,
+    wy: f32,
+    wz: f32
+) -> Vec2 {
+    let iso_x = (wx - wy) * ISO_X_SCALE
+    let iso_y = (wx + wy) * ISO_Y_SCALE - wz * ISO_Z_SCALE
+    Vec2 {
+        x: viewport_w * 0.5 + cam.pan_x + iso_x * cam.zoom,
+        y: viewport_h * 0.5 + cam.pan_y + iso_y * cam.zoom
+    }
+}
+
+/// Projects a `Vec3` world point into 2D screen coordinates.
+pub fn project_vec3(cam: Camera, viewport_w: f32, viewport_h: f32, pt: Vec3) -> Vec2 {
+    project(cam, viewport_w, viewport_h, pt.x, pt.y, pt.z)
+}
+
+/// Exact inverse of `project(..., wz: 0.0)`: maps screen coordinates `(sx, sy)` back
+/// onto the `z = 0` ground plane `(wx, wy)`.
+pub fn unproject_ground(
+    cam: Camera,
+    viewport_w: f32,
+    viewport_h: f32,
+    sx: f32,
+    sy: f32
+) -> Vec2 {
+    if cam.zoom <= 0.0 {
+        return Vec2 { x: 0.0, y: 0.0 }
+    }
+    let iso_x = (sx - viewport_w * 0.5 - cam.pan_x) / cam.zoom
+    let iso_y = (sy - viewport_h * 0.5 - cam.pan_y) / cam.zoom
+    let diff = iso_x / ISO_X_SCALE
+    let sum = iso_y / ISO_Y_SCALE
+    Vec2 {
+        x: 0.5 * (sum + diff),
+        y: 0.5 * (sum - diff)
+    }
+}
+
+/// Painter's-algorithm back-to-front depth key for a ground-plane point `(wx, wy)`.
+///
+/// Smaller values are farther from the camera (drawn first); larger values are closer
+/// to the camera (drawn last and prioritized first during hit-testing).
+pub fn depth_key(wx: f32, wy: f32) -> f32 {
+    wx + wy
+}
+
+/// Painter's-algorithm depth key for an axis-aligned ground footprint `(x, y, w, h)`,
+/// evaluated at its ground center `(x + w * 0.5, y + h * 0.5)`.
+pub fn box_depth_key(x: f32, y: f32, w: f32, h: f32) -> f32 {
+    depth_key(x + w * 0.5, y + h * 0.5)
+}
+
+/// Painter's-algorithm depth key for a building prism (ground center `depth_key`).
+pub fn prism_depth_key(prism: Prism) -> f32 {
+    box_depth_key(prism.x, prism.y, prism.w, prism.h)
+}
+
+/// Painter's-algorithm depth key for a district pad (ground center `depth_key`).
+pub fn district_depth_key(pad: DistrictPad) -> f32 {
+    box_depth_key(pad.x, pad.y, pad.w, pad.h)
+}
+
+priv fn cmp_f32(a: f32, b: f32) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Compares two prisms in painter's-algorithm back-to-front order (`.Less` means `a` is
+/// drawn behind `b`; `.Greater` means `a` is in front of `b`).
+///
+/// Primary key is `prism_depth_key` (ground center `x + w * 0.5 + y + h * 0.5`),
+/// tie-broken deterministically by front-most corner `(x + w) + (y + h)`, `height`, and `file_id`.
+pub fn compare_prism_depth(a: Prism, b: Prism) -> Ordering {
+    let c0 = cmp_f32(prism_depth_key(a), prism_depth_key(b))
+    if !(c0 is .Equal) {
+        return c0
+    }
+    let c1 = cmp_f32(depth_key(a.x + a.w, a.y + a.h), depth_key(b.x + b.w, b.y + b.h))
+    if !(c1 is .Equal) {
+        return c1
+    }
+    let c2 = cmp_f32(a.height, b.height)
+    if !(c2 is .Equal) {
+        return c2
+    }
+    cmp_u32(a.file_id, b.file_id)
+}
+
+priv fn compare_district_depth(a: DistrictPad, b: DistrictPad) -> Ordering {
+    let c0 = cmp_f32(district_depth_key(a), district_depth_key(b))
+    if !(c0 is .Equal) {
+        return c0
+    }
+    let c1 = cmp_f32(depth_key(a.x + a.w, a.y + a.h), depth_key(b.x + b.w, b.y + b.h))
+    if !(c1 is .Equal) {
+        return c1
+    }
+    cmp_u32(a.district_id, b.district_id)
+}
+
+/// Sorts a slice of `Prism`s in place into back-to-front painter's order (consistent with `hit_test`).
+pub fn sort_prisms_back_to_front(mut prisms: [Prism]) {
+    prisms.sort_by { a, b => compare_prism_depth(a, b) }
+}
+
+/// Computes the three visible screen-space face quads (`top`, `left`, `right`) of `prism`.
+pub fn project_prism_faces(
+    cam: Camera,
+    viewport_w: f32,
+    viewport_h: f32,
+    prism: Prism
+) -> PrismFaces {
+    let x0 = prism.x
+    let y0 = prism.y
+    let x1 = prism.x + prism.w
+    let y1 = prism.y + prism.h
+    let z1 = prism.height
+
+    let t00 = project(cam, viewport_w, viewport_h, x0, y0, z1)
+    let t10 = project(cam, viewport_w, viewport_h, x1, y0, z1)
+    let t11 = project(cam, viewport_w, viewport_h, x1, y1, z1)
+    let t01 = project(cam, viewport_w, viewport_h, x0, y1, z1)
+
+    let b10 = project(cam, viewport_w, viewport_h, x1, y0, 0.0)
+    let b11 = project(cam, viewport_w, viewport_h, x1, y1, 0.0)
+    let b01 = project(cam, viewport_w, viewport_h, x0, y1, 0.0)
+
+    PrismFaces {
+        top: Quad { a: t00, b: t10, c: t11, d: t01 },
+        left: Quad { a: t01, b: t11, c: b11, d: b01 },
+        right: Quad { a: t11, b: t10, c: b10, d: b11 }
+    }
+}
+
+/// Projects the ground-plane (`z = 0`) footprint of a `DistrictPad` into a screen-space quad.
+pub fn project_district_quad(
+    cam: Camera,
+    viewport_w: f32,
+    viewport_h: f32,
+    pad: DistrictPad
+) -> Quad {
+    let x0 = pad.x
+    let y0 = pad.y
+    let x1 = pad.x + pad.w
+    let y1 = pad.y + pad.h
+    Quad {
+        a: project(cam, viewport_w, viewport_h, x0, y0, 0.0),
+        b: project(cam, viewport_w, viewport_h, x1, y0, 0.0),
+        c: project(cam, viewport_w, viewport_h, x1, y1, 0.0),
+        d: project(cam, viewport_w, viewport_h, x0, y1, 0.0)
+    }
+}
+
+priv fn cross2(ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    ax * by - ay * bx
+}
+
+priv fn edge_side(a: Vec2, b: Vec2, pt: Vec2) -> f32 {
+    cross2(b.x - a.x, b.y - a.y, pt.x - a.x, pt.y - a.y)
+}
+
+/// Tests whether `pt` lies inside or on the boundary of convex quadrilateral `quad`.
+///
+/// Degenerate (zero-area) quads always return `false`. Accepts either clockwise or
+/// counter-clockwise vertex winding.
+pub fn point_in_quad(pt: Vec2, quad: Quad) -> bool {
+    let area2 = cross2(
+        quad.b.x - quad.a.x,
+        quad.b.y - quad.a.y,
+        quad.c.x - quad.a.x,
+        quad.c.y - quad.a.y
+    ) + cross2(
+        quad.c.x - quad.a.x,
+        quad.c.y - quad.a.y,
+        quad.d.x - quad.a.x,
+        quad.d.y - quad.a.y
+    )
+    if std.f32.abs(area2) <= MIN_QUAD_AREA2 {
+        return false
+    }
+    let s0 = edge_side(quad.a, quad.b, pt)
+    let s1 = edge_side(quad.b, quad.c, pt)
+    let s2 = edge_side(quad.c, quad.d, pt)
+    let s3 = edge_side(quad.d, quad.a, pt)
+    if area2 > 0.0 {
+        s0 >= 0.0 && s1 >= 0.0 && s2 >= 0.0 && s3 >= 0.0
+    } else {
+        s0 <= 0.0 && s1 <= 0.0 && s2 <= 0.0 && s3 <= 0.0
+    }
+}
+
+/// Tests whether screen point `(sx, sy)` hits `prism`, returning which visible face was hit.
+pub fn hit_prism_face(
+    cam: Camera,
+    viewport_w: f32,
+    viewport_h: f32,
+    sx: f32,
+    sy: f32,
+    prism: Prism
+) -> Option<PrismFace> {
+    if cam.zoom <= 0.0 || prism.w <= 0.0 || prism.h <= 0.0 || prism.height < 0.0 {
+        return .None
+    }
+    let pt = Vec2 { x: sx, y: sy }
+    let faces = project_prism_faces(cam, viewport_w, viewport_h, prism)
+    if point_in_quad(pt, faces.top) {
+        return .Some(.Top)
+    }
+    if point_in_quad(pt, faces.left) {
+        return .Some(.Left)
+    }
+    if point_in_quad(pt, faces.right) {
+        return .Some(.Right)
+    }
+    .None
+}
+
+/// Tests whether screen point `(sx, sy)` hits any visible face of `prism`.
+pub fn hit_prism(
+    cam: Camera,
+    viewport_w: f32,
+    viewport_h: f32,
+    sx: f32,
+    sy: f32,
+    prism: Prism
+) -> bool {
+    hit_prism_face(cam, viewport_w, viewport_h, sx, sy, prism).is_some()
+}
+
+/// Hit-tests screen coordinates `(sx, sy)` against building `prisms` (front-to-back by
+/// `compare_prism_depth`, highest depth key first) and falls back to ground-plane
+/// `districts` if no building was hit.
+pub fn hit_test(
+    cam: Camera,
+    viewport_w: f32,
+    viewport_h: f32,
+    sx: f32,
+    sy: f32,
+    prisms: [Prism],
+    districts: [DistrictPad]
+) -> Option<HitTarget> {
+    if cam.zoom <= 0.0 {
+        return .None
+    }
+
+    let best_prism: Option<Prism> = .None
+    for prism in prisms {
+        if best_prism is .Some(cur) {
+            if !(compare_prism_depth(prism, cur) is .Greater) {
+                continue
+            }
+        }
+        if hit_prism(cam, viewport_w, viewport_h, sx, sy, prism) {
+            best_prism = .Some(prism)
+        }
+    }
+    if best_prism is .Some(hit) {
+        return .Some(.Building(hit.file_id))
+    }
+
+    let ground = unproject_ground(cam, viewport_w, viewport_h, sx, sy)
+    let best_district: Option<DistrictPad> = .None
+    for pad in districts {
+        if pad.w <= 0.0 || pad.h <= 0.0 {
+            continue
+        }
+        if best_district is .Some(cur) {
+            if !(compare_district_depth(pad, cur) is .Greater) {
+                continue
+            }
+        }
+        if ground.x >= pad.x && ground.x <= pad.x + pad.w
+            && ground.y >= pad.y && ground.y <= pad.y + pad.h {
+            best_district = .Some(pad)
+        }
+    }
+    if best_district is .Some(hit) {
+        return .Some(.District(hit.district_id))
+    }
+    .None
+}
