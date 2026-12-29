@@ -44,6 +44,18 @@ priv fn rename_change(old_file_id: u32, file_id: u32, lines: u64) -> strata.File
     }
 }
 
+priv fn del_change(file_id: u32) -> strata.FileChange {
+    strata.FileChange {
+        kind: .Delete,
+        file_id,
+        old_file_id: file_id,
+        lines: 0,
+        bytes: 0,
+        lines_added: 0,
+        lines_deleted: 10,
+    }
+}
+
 priv fn delta(commit_ix: u64, author_id: u32, move changes: Vec<strata.FileChange>) -> strata.CommitDelta {
     strata.CommitDelta { commit_ix, author_id, changes }
 }
@@ -120,19 +132,43 @@ test "author stats compute primary author, distinct count, entropy and contentio
     assert approx(early.for_file(1).contention, 0.0, 0.0001)
 }
 
-test "author stats carry history across renames" {
+test "author stats carry history across renames and reset on delete or rename reuse" {
     let deltas: Vec<strata.CommitDelta> = [
         delta(0, 4, [add_change(0, 30)]),
         delta(1, 4, [mod_change(0, 40)]),
         delta(2, 7, [rename_change(0, 1, 40)]),
+        // Reuse old path 0 after rename: must start fresh for author 9 (no stale history from 4).
+        delta(3, 9, [add_change(0, 20)]),
+        // Delete path 1 and re-add it later by author 5: must start fresh (no stale history from 4/7).
+        delta(4, 7, [del_change(1)]),
+        delta(5, 5, [add_change(1, 25)]),
     ]
-    let stats = AuthorStats.from_deltas(2, deltas, 2)
-    let renamed = stats.for_file(1)
+    let at_rename = AuthorStats.from_deltas(2, deltas, 2)
+    let renamed = at_rename.for_file(1)
     assert renamed.primary_author_id == 4
     assert renamed.total_touches == 3
     assert renamed.distinct_authors == 2
     assert renamed.recent_switches == 1
     assert renamed.contention > 0.0
+    assert at_rename.for_file(0).total_touches == 0
+
+    let after_reuse = AuthorStats.from_deltas(2, deltas, 3)
+    let reused = after_reuse.for_file(0)
+    assert reused.primary_author_id == 9
+    assert reused.total_touches == 1
+    assert reused.distinct_authors == 1
+    assert approx(reused.contention, 0.0, 0.0001)
+
+    let after_del = AuthorStats.from_deltas(2, deltas, 4)
+    assert after_del.for_file(1).total_touches == 0
+    assert after_del.for_file(1).distinct_authors == 0
+
+    let after_readd = AuthorStats.from_deltas(2, deltas, 5)
+    let readded = after_readd.for_file(1)
+    assert readded.primary_author_id == 5
+    assert readded.total_touches == 1
+    assert readded.distinct_authors == 1
+    assert approx(readded.contention, 0.0, 0.0001)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -241,19 +277,65 @@ test "seeded kmeans clustering is deterministic and separates distinct file arch
     assert c1.cluster_of(5) == .Some(g_large)
 }
 
-test "cluster map handles empty and single-file commit states cleanly" {
-    let empty_coupling = strata.coupling.CouplingGraph.from_deltas(2, [], strata.coupling.CouplingConfig.default())
-    let empty_authors = AuthorStats.from_deltas(2, [], 0)
+test "cluster map handles empty, single-file, identical-feature and n < k states cleanly" {
+    let empty_coupling = strata.coupling.CouplingGraph.from_deltas(4, [], strata.coupling.CouplingConfig.default())
+    let empty_authors = AuthorStats.from_deltas(4, [], 0)
     let empty_state = strata.CommitState { commit_ix: 0, entries: [] }
-    let cm0 = ClusterMap.build(2, empty_state, empty_coupling, empty_authors)
+    let cm0 = ClusterMap.build(4, empty_state, empty_coupling, empty_authors)
     assert cm0.k == 0
     assert cm0.cluster_of(0) is .None
 
     let one_state = strata.CommitState { commit_ix: 0, entries: [entry(0, 20, 640, 1, 0)] }
-    let cm1 = ClusterMap.build(2, one_state, empty_coupling, empty_authors)
+    let cm1 = ClusterMap.build(4, one_state, empty_coupling, empty_authors)
     assert cm1.k == 1
     assert cm1.cluster_of(0) == .Some(0u32)
     assert cm1.cluster_of(1) is .None
+
+    // Identical features across multiple live files collapse to a single cluster instead of splitting by index.
+    let ident_deltas: Vec<strata.CommitDelta> = [
+        delta(0, 0, [add_change(0, 50), add_change(1, 50), add_change(2, 50)]),
+    ]
+    let ident_authors = AuthorStats.from_deltas(4, ident_deltas, 0)
+    let ident_state = strata.CommitState {
+        commit_ix: 0,
+        entries: [
+            entry(0, 50, 1600, 1, 0),
+            entry(1, 50, 1600, 1, 0),
+            entry(2, 50, 1600, 1, 0),
+        ],
+    }
+    let cm_ident = ClusterMap.build(4, ident_state, empty_coupling, ident_authors)
+    assert cm_ident.k == 1
+    assert cm_ident.counts == [3]
+    assert cm_ident.inertia == 0.0
+    assert cm_ident.cluster_of(0) == .Some(0u32)
+    assert cm_ident.cluster_of(1) == .Some(0u32)
+    assert cm_ident.cluster_of(2) == .Some(0u32)
+    assert cm_ident.cluster_of(3) is .None
+
+    // n < k clamps effective k to n (default k = 6 with 3 distinct live files).
+    let small_deltas: Vec<strata.CommitDelta> = [
+        delta(0, 0, [add_change(0, 10)]),
+        delta(1, 1, [add_change(1, 100), add_change(2, 1000)]),
+        delta(2, 2, [mod_change(2, 1200)]),
+    ]
+    let small_coupling = strata.coupling.CouplingGraph.from_deltas(4, small_deltas, strata.coupling.CouplingConfig.default())
+    let small_authors = AuthorStats.from_deltas(4, small_deltas, 2)
+    let small_state = strata.CommitState {
+        commit_ix: 2,
+        entries: [
+            entry(0, 10, 320, 1, 0),
+            entry(1, 100, 3200, 2, 1),
+            entry(2, 1200, 38400, 10, 2),
+        ],
+    }
+    let cm_small = ClusterMap.build(4, small_state, small_coupling, small_authors)
+    assert cm_small.k == 3
+    for fid in 0..3u32 {
+        let .Some(cid) = cm_small.cluster_of(fid) else { assert false; return }
+        assert cid.to_u64() < cm_small.k
+    }
+    assert cm_small.cluster_of(3) is .None
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -801,7 +801,7 @@ pub fn view(m: Model, mut v: ui.View<Msg>) {
             v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods {}, Msg.ToggleArcs)
         }
         v.col("shell", ui.Box { h: .Fill }) { mut v =>
-            draw_top_bar(m, mut v)
+            draw_top_bar(m, mut v, win_w)
             draw_viewport(m, mut v, vw, vh)
             let hud = strata.scrubber.hud_for(m.timeline, m.state, strata.lens.DEFAULT_HEAT_DECAY)
             v.scope("timeline", { move s: strata.scrubber.ScrubMsg => Msg.Scrub(s) }) { mut v =>
@@ -819,7 +819,7 @@ pub fn view(m: Model, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw_top_bar(m: Model, mut v: ui.View<Msg>) {
+priv fn draw_top_bar(m: Model, mut v: ui.View<Msg>, win_w: f32) {
     let top_st = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(TOP_BG, 1.0)),
         border: .Some(ui.Color.from_rgb(TOP_BORDER, 1.0)),
@@ -835,19 +835,22 @@ priv fn draw_top_bar(m: Model, mut v: ui.View<Msg>) {
         font: ui.Font { scale: 0.92 },
     })
     let t = m.timeline
+    let title = strata.scrubber.ellipsize(m.repo_name, 24)
     let info = "${strata.scrubber.group_thousands(t.file_count())} paths · ${strata.scrubber.group_thousands(t.author_count())} authors"
     v.row("top", ui.Box { h: .Fixed(TOP_BAR_H), gap: 14.0, align: .Center, style: top_st }) { mut v =>
-        v.text_box("repo", m.repo_name, .Hug, .Hug, title_st)
+        v.text_box("repo", title, .Hug, .Hug, title_st)
         v.text_box("info", info, .Hug, .Hug, muted_st)
         v.spacer("gap", .Fill, .Fixed(1.0))
-        v.text_box("hint", "⌘K jump · A arcs · F fit · drag to pan · scroll to zoom", .Hug, .Hug, muted_st)
+        if win_w >= 1260.0 {
+            v.text_box("hint", "⌘K jump · A arcs · F fit", .Hug, .Hug, muted_st)
+        }
         let arcs_label = if m.show_arcs { "Arcs: On" } else { "Arcs" }
         let arcs_style = ui.kit.ButtonStyle {
             kind: if m.show_arcs { .Primary } else { .Secondary },
             size: .Sm,
         }
         ui.kit.button(mut v, "arcs", arcs_label, arcs_style, .Dark, Msg.ToggleArcs)
-        ui.kit.segments(mut v, "lens", LENS_LABELS, lens_index(m.lens), 360.0, .Dark, { i => Msg.SetLens(i) })
+        ui.kit.segments(mut v, "lens", LENS_LABELS, lens_index(m.lens), 336.0, .Dark, { i => Msg.SetLens(i) })
     }
 }
 

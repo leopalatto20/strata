@@ -97,19 +97,6 @@ priv fn FileAuthorAcc.record(mut acc: FileAuthorAcc, author_id: u32) {
     acc.recent.push(author_id)
 }
 
-priv fn FileAuthorAcc.clone_into(acc: FileAuthorAcc) -> FileAuthorAcc {
-    let counts: Map<u32, u64> = Map.new()
-    for k in acc.counts.keys_view() {
-        let v = acc.counts.lookup(k) ?? 0u64
-        counts.insert(k, v)
-    }
-    let recent: Vec<u32> = Vec.with_capacity(acc.recent.len())
-    for a in acc.recent {
-        recent.push(a)
-    }
-    FileAuthorAcc { counts, recent, total_touches: acc.total_touches }
-}
-
 /// Computes normalized entropy, recent switches, primary author, and contention from `acc`.
 priv fn finalize_author_stats(acc: FileAuthorAcc) -> FileAuthorStats {
     if acc.total_touches == 0 || acc.counts.len() == 0 {
@@ -218,12 +205,14 @@ pub fn AuthorStats.from_deltas(
                 .Rename => {
                     let old_fid = ch.old_file_id.to_u64()
                     if old_fid < file_count && old_fid != fid {
-                        let carried = accs[old_fid].clone_into()
+                        let carried = std.mem.replace(mut accs[old_fid], FileAuthorAcc.new())
                         accs[fid] = move carried
                     }
                     accs[fid].record(author)
                 }
-                .Delete => {}
+                .Delete => {
+                    accs[fid] = FileAuthorAcc.new()
+                }
             }
         }
     }
@@ -362,6 +351,24 @@ pub fn ClusterMap.build_with(
     }
 }
 
+priv fn single_cluster_map(file_count: u64, state: strata.CommitState) -> ClusterMap {
+    let assignments: Vec<u32> = Vec.filled(file_count, NO_CLUSTER)
+    for e in state.entries {
+        let fid = e.file_id.to_u64()
+        if fid < file_count {
+            assignments[fid] = 0u32
+        }
+    }
+    ClusterMap {
+        commit_ix: state.commit_ix,
+        k: 1,
+        assignments,
+        counts: [state.entries.len()],
+        centroids: Vec.filled(FEATURE_DIMS, 0.0),
+        inertia: 0.0,
+    }
+}
+
 /// Builds a `ClusterMap` using the caller's `std.tasks.Tasks` service and `kmeans.fit_f32`.
 pub fn ClusterMap.build_with_tasks(
     file_count: u64,
@@ -370,13 +377,12 @@ pub fn ClusterMap.build_with_tasks(
     authors: AuthorStats,
     cfg: ClusterConfig,
 ) -> ClusterMap needs { std.tasks.Tasks } {
-    let assignments: Vec<u32> = Vec.filled(file_count, NO_CLUSTER)
     let n = state.entries.len()
     if n == 0 {
         return ClusterMap {
             commit_ix: state.commit_ix,
             k: 0,
-            assignments,
+            assignments: Vec.filled(file_count, NO_CLUSTER),
             counts: [],
             centroids: [],
             inertia: 0.0,
@@ -385,23 +391,21 @@ pub fn ClusterMap.build_with_tasks(
 
     let eff_k = std.num.min(std.num.max(cfg.k, 1), n)
     if eff_k == 1 {
-        for e in state.entries {
-            let fid = e.file_id.to_u64()
-            if fid < file_count {
-                assignments[fid] = 0u32
-            }
-        }
-        return ClusterMap {
-            commit_ix: state.commit_ix,
-            k: 1,
-            assignments,
-            counts: [n],
-            centroids: Vec.filled(FEATURE_DIMS, 0.0),
-            inertia: 0.0,
-        }
+        return single_cluster_map(file_count, state)
     }
 
     let features = build_feature_matrix(state, coupling, authors)
+    let all_zero = for v in features {
+        if v != 0.0 {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_zero {
+        return single_cluster_map(file_count, state)
+    }
+
     let opts = kmeans.Options {
         k: eff_k,
         algorithm: .Lloyd,
@@ -416,6 +420,7 @@ pub fn ClusterMap.build_with_tasks(
     let fitted = try kmeans.fit_f32(features, FEATURE_DIMS, opts)
     match move fitted {
         .Ok(model) => {
+            let assignments: Vec<u32> = Vec.filled(file_count, NO_CLUSTER)
             for i in 0..n {
                 let fid = state.entries[i].file_id.to_u64()
                 if fid < file_count && i < model.labels.len() {
@@ -431,23 +436,7 @@ pub fn ClusterMap.build_with_tasks(
                 inertia: model.inertia,
             }
         }
-        .Err(_) => {
-            // Fallback: assign all live files to cluster 0 if kmeans rejects degenerate input.
-            for e in state.entries {
-                let fid = e.file_id.to_u64()
-                if fid < file_count {
-                    assignments[fid] = 0u32
-                }
-            }
-            ClusterMap {
-                commit_ix: state.commit_ix,
-                k: 1,
-                assignments,
-                counts: [n],
-                centroids: Vec.filled(FEATURE_DIMS, 0.0),
-                inertia: 0.0,
-            }
-        }
+        .Err(_) => single_cluster_map(file_count, state)
     }
 }
 
