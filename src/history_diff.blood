@@ -1,0 +1,515 @@
+namespace strata.history_diff
+
+// Lazy, on-demand historical diff computation and syntax-highlighted line spans for any
+// `(file_id, commit_ix)` pair directly from `.git` blobs.
+//
+// Blobs are resolved on demand through `git.object.Store` (never spawning a `git` subprocess),
+// diffed at line granularity with `git.diff.diff_blobs`, and tokenized into `syntax.Span` runs
+// via `syntax.start` + `syntax.lex_line` using independent parent/current lexers so multi-line
+// comments and strings stay accurate across hunks and across deleted/inserted edits.
+
+/// Default number of unchanged context lines around each diff hunk.
+pub const DEFAULT_CONTEXT: u64 = 3
+
+/// Failures specific to resolving or diffing a `(file_id, commit_ix)` against a `Timeline`.
+@derive(Eq, Show, Copy)
+pub enum HistoryDiffError {
+    /// `commit_ix` is past the last commit of a timeline holding `len` commits.
+    CommitOutOfRange { ix: u64, len: u64 }
+    /// `file_id` is past the last interned path of a timeline holding `len` files.
+    FileOutOfRange { id: u32, len: u64 }
+}
+
+/// Resolved parent and current blob identities for one `(file_id, commit_ix)` pair.
+@derive(Eq)
+pub struct BlobPair {
+    pub file_id: u32
+    pub commit_ix: u64
+    /// Path of `file_id` in `Timeline.files`.
+    pub path: str
+    /// Path in the parent commit (`old_path != path` when `file_id` was renamed in `commit_ix`).
+    pub old_path: str
+    /// Blob OID in the first-parent commit, or `.None` if absent (or root commit).
+    pub old_oid: Option<git.Oid>
+    /// Blob OID in `commit_ix`, or `.None` if absent.
+    pub new_oid: Option<git.Oid>
+}
+
+/// High-level change classification for a file at a commit.
+@derive(Eq, Show, Copy)
+pub enum DiffStatus {
+    /// File was created in this commit (no parent blob).
+    Added
+    /// File was modified in this commit (both blobs exist and differ).
+    Modified
+    /// File was deleted in this commit (no current blob).
+    Deleted
+    /// File was renamed in this commit (`old_path != path`).
+    Renamed
+    /// File exists in both commits with the same path and blob OID.
+    Unchanged
+    /// File did not exist in either the parent or current commit.
+    Absent
+}
+
+/// Role of one rendered line inside a diff hunk.
+@derive(Eq, Show, Copy)
+pub enum DiffLineKind {
+    Context
+    Added
+    Deleted
+}
+
+/// One diff line with 1-based line numbers, display text, and syntax token spans.
+@derive(Eq, Show)
+pub struct HighlightedLine {
+    pub kind: DiffLineKind
+    /// 1-based line number in the parent blob (`.None` for `Added` lines).
+    pub old_line: Option<u64>
+    /// 1-based line number in the current blob (`.None` for `Deleted` lines).
+    pub new_line: Option<u64>
+    /// Line text with trailing `\n` / `\r\n` stripped.
+    pub text: str
+    /// Contiguous, strictly increasing byte spans covering `text`.
+    pub spans: Vec<syntax.Span>
+}
+
+/// One unified diff hunk with 1-based header coordinates and highlighted lines.
+@derive(Eq, Show)
+pub struct DiffHunk {
+    pub old_start: u64
+    pub old_count: u64
+    pub new_start: u64
+    pub new_count: u64
+    /// Formatted unified hunk header, e.g. `"@@ -10,4 +10,5 @@"`.
+    pub header: str
+    pub lines: Vec<HighlightedLine>
+}
+
+/// Complete on-demand historical diff result for one `(file_id, commit_ix)` pair.
+@derive(Eq)
+pub struct HistoricalDiff {
+    pub file_id: u32
+    pub commit_ix: u64
+    pub path: str
+    pub old_path: str
+    /// Language name passed to `syntax.start`.
+    pub language: str
+    pub status: DiffStatus
+    pub old_oid: Option<git.Oid>
+    pub new_oid: Option<git.Oid>
+    pub is_binary: bool
+    pub is_too_large: bool
+    pub lines_added: u64
+    pub lines_deleted: u64
+    pub hunks: Vec<DiffHunk>
+}
+
+/// Total number of `HighlightedLine`s across all hunks.
+pub fn HistoricalDiff.total_lines(d: HistoricalDiff) -> u64 {
+    let n: u64 = 0
+    for h in d.hunks { n += h.lines.len() }
+    n
+}
+
+/// `true` when there are no diff hunks to display.
+pub fn HistoricalDiff.is_empty(d: HistoricalDiff) -> bool { d.hunks.is_empty() }
+
+/// Opens a reusable `git.object.Store` for the repository backing `timeline`.
+pub fn open_store(
+    timeline: strata.Timeline,
+) -> git.object.Store needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    open_store_at(timeline.repo_root)?
+}
+
+/// Opens a reusable `git.object.Store` for the Git repository at or above `repo_path`.
+pub fn open_store_at(
+    repo_path: str,
+) -> git.object.Store needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo = git.open(repo_path)?
+    git.object.Store.open(repo)?
+}
+
+/// Resolves the parent and current blob OIDs for `(file_id, commit_ix)` from `store`.
+///
+/// Accounts for exact renames recorded in `timeline.deltas[commit_ix]`, so a renamed file
+/// resolves its parent blob at `old_path` and its current blob at `path`.
+pub fn resolve_blobs(
+    mut store: git.object.Store, timeline: strata.Timeline, file_id: u32, commit_ix: u64,
+) -> BlobPair needs { std.sys.Fs } fails { HistoryDiffError, git.Error, std.sys.IoError } {
+    if commit_ix >= timeline.commits.len() {
+        fail HistoryDiffError.CommitOutOfRange { ix: commit_ix, len: timeline.commits.len() }
+    }
+    if file_id.to_u64() >= timeline.files.len() {
+        fail HistoryDiffError.FileOutOfRange { id: file_id, len: timeline.files.len() }
+    }
+
+    let path = timeline.files[file_id.to_u64()].clone()
+    let old_path = parent_path_for(timeline, file_id, commit_ix, path)
+
+    let cur_commit_oid = git.Oid.parse(timeline.commits[commit_ix].sha)?
+    let cur_commit = store.read_commit(cur_commit_oid)?
+    let new_oid = resolve_tree_blob(mut store, cur_commit.tree, path)?
+
+    let old_oid: Option<git.Oid> = if commit_ix > 0 {
+        let prev_commit_oid = git.Oid.parse(timeline.commits[commit_ix - 1].sha)?
+        let prev_commit = store.read_commit(prev_commit_oid)?
+        resolve_tree_blob(mut store, prev_commit.tree, old_path)?
+    } else {
+        .None
+    }
+
+    BlobPair { file_id, commit_ix, path, old_path, old_oid, new_oid }
+}
+
+/// Computes the syntax-highlighted historical diff for `(file_id, commit_ix)` using an open `store`.
+pub fn compute(
+    mut store: git.object.Store,
+    timeline: strata.Timeline,
+    file_id: u32,
+    commit_ix: u64,
+    context: u64 = DEFAULT_CONTEXT,
+) -> HistoricalDiff needs { std.sys.Fs } fails { HistoryDiffError, git.Error, std.sys.IoError } {
+    let pair = resolve_blobs(mut store, timeline, file_id, commit_ix)?
+    let language = language_for_path(pair.path)
+    let status = classify_status(pair)
+
+    if status == DiffStatus.Absent || status == DiffStatus.Unchanged {
+        return empty_diff(move pair, move language, status, false, false)
+    }
+    if status == DiffStatus.Renamed && pair.old_oid == pair.new_oid {
+        return empty_diff(move pair, move language, status, false, false)
+    }
+
+    let old_bytes: Vec<u8> = match pair.old_oid {
+        .Some(oid) => match read_blob_bounded(mut store, oid)? {
+            .Some(data) => data,
+            .None => return empty_diff(move pair, move language, status, false, true),
+        },
+        .None => [],
+    }
+    let new_bytes: Vec<u8> = match pair.new_oid {
+        .Some(oid) => match read_blob_bounded(mut store, oid)? {
+            .Some(data) => data,
+            .None => return empty_diff(move pair, move language, status, false, true),
+        },
+        .None => [],
+    }
+
+    let (is_binary, lines_added, lines_deleted, hunks) =
+        diff_and_highlight(old_bytes.view_of(), new_bytes.view_of(), language, context)
+
+    HistoricalDiff {
+        file_id: pair.file_id,
+        commit_ix: pair.commit_ix,
+        path: pair.path,
+        old_path: pair.old_path,
+        language,
+        status,
+        old_oid: pair.old_oid,
+        new_oid: pair.new_oid,
+        is_binary,
+        is_too_large: false,
+        lines_added,
+        lines_deleted,
+        hunks,
+    }
+}
+
+/// Convenience wrapper around `open_store` + `compute` for one-shot diff lookups.
+pub fn load(
+    timeline: strata.Timeline,
+    file_id: u32,
+    commit_ix: u64,
+    context: u64 = DEFAULT_CONTEXT,
+) -> HistoricalDiff needs { std.sys.Fs } fails { HistoryDiffError, git.Error, std.sys.IoError } {
+    let store = open_store(timeline)?
+    compute(mut store, timeline, file_id, commit_ix, context)?
+}
+
+/// Highlights a standalone sequence of source lines with `syntax.start` + `syntax.lex_line`.
+///
+/// Useful for displaying unchanged file contents or testing lexer spans directly.
+pub fn highlight_lines(
+    lines: [str], language: str, kind: DiffLineKind = DiffLineKind.Context,
+) -> Vec<HighlightedLine> {
+    let lexer = syntax.start(language)
+    let out: Vec<HighlightedLine> = Vec.with_capacity(lines.len())
+    for i in 0..lines.len() {
+        let text = lines[i].clone()
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, text, mut spans)
+        let line_no = i + 1
+        let (old_line, new_line): (Option<u64>, Option<u64>) = match kind {
+            .Context => (.Some(line_no), .Some(line_no)),
+            .Added => (.None, .Some(line_no)),
+            .Deleted => (.Some(line_no), .None),
+        }
+        out.push(HighlightedLine { kind, old_line, new_line, text, spans })
+    }
+    out
+}
+
+/// Maps a repository-relative file path to a language name accepted by `syntax.start`.
+pub fn language_for_path(path: str) -> str {
+    let base_start = last_byte(path, '/')
+    let base = if base_start is .Some(i) { path[i + 1..path.len()].clone() } else { path.clone() }
+    if base.is_empty() { return "plain" }
+
+    if last_byte(base, '.') is .Some(dot) {
+        if dot > 0 && dot + 1 < base.len() {
+            let ext = base[dot + 1..base.len()].clone()
+            if syntax.lang_from_name(ext) != syntax.Lang.Plain {
+                return ext
+            }
+        }
+    }
+
+    if base == ".bashrc" || base == ".zshrc" || base == ".profile" { return "sh" }
+    if base == "Makefile" || base == "GNUmakefile" || base == "Dockerfile" { return "generic" }
+    "plain"
+}
+
+/// Formats a unified diff hunk header (`@@ -a,b +c,d @@`).
+pub fn format_hunk_header(old_start: u64, old_count: u64, new_start: u64, new_count: u64) -> str {
+    "@@ -${format_range(old_start, old_count)} +${format_range(new_start, new_count)} @@"
+}
+
+/// Dark-mode sRGB color for each `syntax.Tone`, tuned for Strata's `#0D0F14` canvas.
+pub fn tone_rgb(tone: syntax.Tone) -> strata.lens.Rgb {
+    let hex: u32 = match tone {
+        .Plain => 0xE6EDF3,
+        .Space => 0x6E7681,
+        .Keyword => 0xFF7B72,
+        .StringLit => 0xA5D6FF,
+        .Comment => 0x8B949E,
+        .Number => 0x79C0FF,
+        .Type => 0xFFA657,
+        .Function => 0xD2A8FF,
+        .Property => 0x79C0FF,
+        .Parameter => 0xFFA657,
+        .Variable => 0xE6EDF3,
+        .Constant => 0x79C0FF,
+        .Operator => 0xFF7B72,
+        .Punctuation => 0xC9D1D9,
+        .Addition => 0x7EE787,
+        .Deletion => 0xFFA198,
+        .Info => 0x79C0FF,
+    }
+    strata.lens.Rgb.hex(hex)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Internals
+// ---------------------------------------------------------------------------------------------
+
+priv fn empty_diff(
+    move pair: BlobPair, move language: str, status: DiffStatus, is_binary: bool, is_too_large: bool,
+) -> HistoricalDiff {
+    HistoricalDiff {
+        file_id: pair.file_id,
+        commit_ix: pair.commit_ix,
+        path: pair.path,
+        old_path: pair.old_path,
+        language,
+        status,
+        old_oid: pair.old_oid,
+        new_oid: pair.new_oid,
+        is_binary,
+        is_too_large,
+        lines_added: 0,
+        lines_deleted: 0,
+        hunks: [],
+    }
+}
+
+priv fn classify_status(pair: BlobPair) -> DiffStatus {
+    match (pair.old_oid, pair.new_oid) {
+        (.None, .None) => DiffStatus.Absent,
+        (.None, .Some(_)) => DiffStatus.Added,
+        (.Some(_), .None) => DiffStatus.Deleted,
+        (.Some(a), .Some(b)) => {
+            if pair.old_path != pair.path {
+                DiffStatus.Renamed
+            } else if a == b {
+                DiffStatus.Unchanged
+            } else {
+                DiffStatus.Modified
+            }
+        }
+    }
+}
+
+priv fn parent_path_for(timeline: strata.Timeline, file_id: u32, commit_ix: u64, path: str) -> str {
+    let changes = timeline.deltas[commit_ix].changes
+    for c in changes {
+        if c.kind == strata.ChangeKind.Rename && c.file_id == file_id {
+            return timeline.files[c.old_file_id.to_u64()].clone()
+        }
+    }
+    path.clone()
+}
+
+/// Resolves `rel_path` inside `tree_oid` to a blob OID, returning `.None` if missing, a directory,
+/// or a submodule gitlink.
+priv fn resolve_tree_blob(
+    mut store: git.object.Store, tree_oid: git.Oid, rel_path: str,
+) -> Option<git.Oid> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    try {
+        let entry = store.read_tree_path(tree_oid, rel_path)?
+        if entry.is_dir() || entry.is_gitlink() {
+            .None
+        } else {
+            .Some(entry.oid)
+        }
+    } catch {
+        git.Error.PathNotFound => .None,
+        _ => ?,
+    }
+}
+
+/// Reads a blob, returning `.None` if it exceeds the object store's size bound.
+priv fn read_blob_bounded(
+    mut store: git.object.Store, oid: git.Oid,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    try {
+        .Some(store.read_blob(oid)?)
+    } catch {
+        git.Error.ObjectTooLarge { .. } => .None,
+        _ => ?,
+    }
+}
+
+/// Computes line-level hunks via `git.diff.diff_blobs` and syntax-highlights every hunk line.
+priv fn diff_and_highlight(
+    old_bytes: [u8], new_bytes: [u8], language: str, context: u64,
+) -> (bool, u64, u64, Vec<DiffHunk>) {
+    let blob_diff = git.diff.diff_blobs(old_bytes, new_bytes, context)
+    if blob_diff.is_binary {
+        return (true, 0, 0, [])
+    }
+    if blob_diff.hunks.is_empty() {
+        return (false, blob_diff.stats.added, blob_diff.stats.deleted, [])
+    }
+
+    let old_lines = split_blob_lines(old_bytes)
+    let new_lines = split_blob_lines(new_bytes)
+
+    let old_lexer = syntax.start(language)
+    let new_lexer = syntax.start(language)
+    let old_cursor: u64 = 0
+    let new_cursor: u64 = 0
+    let scratch: Vec<syntax.Span> = []
+
+    let hunks: Vec<DiffHunk> = Vec.with_capacity(blob_diff.hunks.len())
+    for h in blob_diff.hunks {
+        let lines: Vec<HighlightedLine> = []
+        for e in h.edits {
+            match e.op {
+                .Equal => {
+                    advance_lexer(mut new_lexer, new_lines, mut new_cursor, e.b_start, mut scratch)
+                    for k in 0..e.b_len {
+                        let a_ix = e.a_start + k
+                        let b_ix = e.b_start + k
+                        let text = new_lines[b_ix].clone()
+                        let spans: Vec<syntax.Span> = []
+                        syntax.lex_line(mut new_lexer, text, mut spans)
+                        new_cursor = b_ix + 1
+                        lines.push(HighlightedLine {
+                            kind: DiffLineKind.Context,
+                            old_line: .Some(a_ix + 1),
+                            new_line: .Some(b_ix + 1),
+                            text,
+                            spans,
+                        })
+                    }
+                }
+                .Delete => {
+                    advance_lexer(mut old_lexer, old_lines, mut old_cursor, e.a_start, mut scratch)
+                    for k in 0..e.a_len {
+                        let a_ix = e.a_start + k
+                        let text = old_lines[a_ix].clone()
+                        let spans: Vec<syntax.Span> = []
+                        syntax.lex_line(mut old_lexer, text, mut spans)
+                        old_cursor = a_ix + 1
+                        lines.push(HighlightedLine {
+                            kind: DiffLineKind.Deleted,
+                            old_line: .Some(a_ix + 1),
+                            new_line: .None,
+                            text,
+                            spans,
+                        })
+                    }
+                }
+                .Insert => {
+                    advance_lexer(mut new_lexer, new_lines, mut new_cursor, e.b_start, mut scratch)
+                    for k in 0..e.b_len {
+                        let b_ix = e.b_start + k
+                        let text = new_lines[b_ix].clone()
+                        let spans: Vec<syntax.Span> = []
+                        syntax.lex_line(mut new_lexer, text, mut spans)
+                        new_cursor = b_ix + 1
+                        lines.push(HighlightedLine {
+                            kind: DiffLineKind.Added,
+                            old_line: .None,
+                            new_line: .Some(b_ix + 1),
+                            text,
+                            spans,
+                        })
+                    }
+                }
+            }
+        }
+        let header = format_hunk_header(h.a_start, h.a_count, h.b_start, h.b_count)
+        hunks.push(DiffHunk {
+            old_start: h.a_start,
+            old_count: h.a_count,
+            new_start: h.b_start,
+            new_count: h.b_count,
+            header,
+            lines,
+        })
+    }
+
+    (false, blob_diff.stats.added, blob_diff.stats.deleted, hunks)
+}
+
+/// Advances `lexer` through `lines[cursor..target]` so multi-line token state stays accurate.
+priv fn advance_lexer(
+    mut lexer: syntax.Lexer, lines: Vec<str>, mut cursor: u64, target: u64, mut scratch: Vec<syntax.Span>,
+) {
+    while cursor < target && cursor < lines.len() {
+        syntax.lex_line(mut lexer, lines[cursor], mut scratch)
+        cursor += 1
+    }
+}
+
+/// Splits raw blob bytes into lines using the exact same line boundary rules as `diff.diff_lines`,
+/// stripping trailing `\n` / `\r\n` and decoding UTF-8 lossily.
+priv fn split_blob_lines(data: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = data.len()
+    if n == 0 { return out }
+    let start: u64 = 0
+    while start < n {
+        let nl = std.bytes.find_byte(data, start, n, '\n')
+        let end = if nl > start && data[nl - 1] == '\r' { nl - 1 } else { nl }
+        out.push(std.text.from_utf8_lossy(data[start..end]))
+        if nl >= n { break }
+        start = nl + 1
+    }
+    out
+}
+
+priv fn format_range(start: u64, count: u64) -> str {
+    if count == 1 { "$start" } else { "$start,$count" }
+}
+
+priv fn last_byte(s: str, needle: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == needle { return .Some(i) }
+    }
+    .None
+}
