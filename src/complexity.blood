@@ -445,7 +445,9 @@ pub struct ComplexityCache {
     priv factors: Vec<f32>
     /// Current per-`file_id` full metrics (when computed).
     priv metrics: Vec<Option<ComplexityMetrics>>
-    /// Last commit index synced into `factors`.
+    /// Lazily opened Git object store reused across commit syncs.
+    priv store: Option<git.object.Store>
+    /// Last commit index synced into `factors` (`.None` when a pass stopped early at `budget`).
     priv synced_commit: Option<u64>
     /// Highest factor observed so far across all scored files.
     pub max_factor: f32
@@ -462,6 +464,7 @@ pub fn ComplexityCache.new(file_count: u64) -> ComplexityCache {
         by_oid: Map.new(),
         factors: Vec.filled(file_count, MIN_HEIGHT_FACTOR),
         metrics: Vec.filled(file_count, .None),
+        store: .None,
         synced_commit: .None,
         max_factor: MIN_HEIGHT_FACTOR,
         parse_count: 0,
@@ -550,13 +553,21 @@ priv fn sync_commit_inner(
             return 0
         }
     }
-    let repo = git.open(timeline.repo_root)?
-    let store = git.object.Store.open(repo)?
+    let store = match std.mem.replace(mut c.store, .None) {
+        .Some(s) => s
+        .None => {
+            let repo = git.open(timeline.repo_root)?
+            git.object.Store.open(repo)?
+        }
+    }
+    defer { c.store = .Some(move store) }
+
     let commit_oid = git.Oid.parse(timeline.commits[state.commit_ix].sha)?
     let commit = store.read_commit(commit_oid)?
 
     let updated: u64 = 0
     let misses: u64 = 0
+    let hit_budget = false
 
     // Fast path: stepping forward by 1 commit only needs to re-score the commit's changed files.
     let step_forward = if c.synced_commit is .Some(prev) { prev + 1 == state.commit_ix } else { false }
@@ -572,6 +583,7 @@ priv fn sync_commit_inner(
                 continue
             }
             if misses >= budget {
+                hit_budget = true
                 break
             }
             let path = timeline.files[ix]
@@ -592,6 +604,7 @@ priv fn sync_commit_inner(
                 continue
             }
             if misses >= budget {
+                hit_budget = true
                 break
             }
             let path = timeline.files[ix]
@@ -605,7 +618,7 @@ priv fn sync_commit_inner(
             }
         }
     }
-    c.synced_commit = .Some(state.commit_ix)
+    c.synced_commit = if hit_budget { .None } else { .Some(state.commit_ix) }
     updated
 }
 
@@ -700,9 +713,11 @@ priv const HDR_RLE_LEN: u64 = 104
 priv const WIRE_SHIFT: u8 = 0
 priv const WIRE_REDUCE: u8 = 1
 priv const WIRE_ACCEPT: u8 = 2
+priv const WIRE_SHIFT_EXTRA: u8 = 1
 
-priv const SYM_COUNT: u64 = 14
-priv const TOK_COUNT: u64 = 8
+priv const SYM_COUNT: u64 = 15
+priv const TOK_COUNT: u64 = 9
+priv const COMMENT_SYM: u64 = 8
 priv const STATE_COUNT: u64 = 22
 
 priv const META_VIS_NAMED: u8 = tree_sitter.META_VISIBLE | tree_sitter.META_NAMED
@@ -728,6 +743,11 @@ priv fn push_action_entry(mut out: Vec<u8>, start: u32, count: u8, reusable: u8)
 priv fn push_shift(mut out: Vec<u8>, state: u16) {
     out.push_bytes([WIRE_SHIFT, 0])
     push_u16s(mut out, [state, 0, 0])
+}
+
+priv fn push_shift_extra(mut out: Vec<u8>) {
+    out.push_bytes([WIRE_SHIFT, WIRE_SHIFT_EXTRA])
+    push_u16s(mut out, [0u16, 0, 0])
 }
 
 priv fn push_reduce(mut out: Vec<u8>, sym: u16, cc: u8) {
@@ -778,7 +798,8 @@ priv fn set_cell(mut cells: Vec<u16>, state: u64, sym: u64, val: u16) {
 }
 
 priv fn set_reduce_all_tokens(mut cells: Vec<u16>, state: u64, entry_id: u16) {
-    for tok in 0..TOK_COUNT {
+    // Only non-extra tokens (0..8) trigger reduce; `comment` (8) is always shifted as extra.
+    for tok in 0..COMMENT_SYM {
         set_cell(mut cells, state, tok, entry_id)
     }
 }
@@ -791,15 +812,20 @@ priv fn set_item_shifts_and_gotos(mut cells: Vec<u16>, state: u64, items_goto: u
     set_cell(mut cells, state, 5, 3)
     set_cell(mut cells, state, 7, 4)
     if items_goto > 0 {
-        set_cell(mut cells, state, 9, items_goto)
+        set_cell(mut cells, state, 10, items_goto)
     }
-    set_cell(mut cells, state, 10, item_goto)
-    set_cell(mut cells, state, 11, 9)
-    set_cell(mut cells, state, 12, 10)
-    set_cell(mut cells, state, 13, 11)
+    set_cell(mut cells, state, 11, item_goto)
+    set_cell(mut cells, state, 12, 9)
+    set_cell(mut cells, state, 13, 10)
+    set_cell(mut cells, state, 14, 11)
 }
 
 priv fn build_block_grammar_bstb() -> Vec<u8> {
+    // Symbols (15 total: 9 tokens 0..8, 6 non-terminals 9..14):
+    //  0: end, 1: '{', 2: '}', 3: '(', 4: ')', 5: '[', 6: ']', 7: atom, 8: comment (hidden extra)
+    //  9: source_file, 10: items (hidden), 11: item (hidden),
+    // 12: block, 13: paren_group, 14: bracket_group
+    //
     // Action table (1-indexed in parse table; entry 0 is empty):
     //  1: Shift 3      ('{')
     //  2: Shift 4      ('(')
@@ -812,26 +838,32 @@ priv fn build_block_grammar_bstb() -> Vec<u8> {
     //  9: Shift 20     (')' non-empty paren)
     // 10: Shift 21     (']' non-empty bracket)
     // 11: Accept
-    // 12: Reduce source_file (8), cc=0
-    // 13: Reduce source_file (8), cc=1
-    // 14: Reduce items (9), cc=1
-    // 15: Reduce items (9), cc=2
-    // 16: Reduce item (10), cc=1
-    // 17: Reduce block (11), cc=2
-    // 18: Reduce block (11), cc=3
-    // 19: Reduce paren_group (12), cc=2
-    // 20: Reduce paren_group (12), cc=3
-    // 21: Reduce bracket_group (13), cc=2
-    // 22: Reduce bracket_group (13), cc=3
-    let action_items: u32 = 22
+    // 12: Reduce source_file (9), cc=0
+    // 13: Reduce source_file (9), cc=1
+    // 14: Reduce items (10), cc=1
+    // 15: Reduce items (10), cc=2
+    // 16: Reduce item (11), cc=1
+    // 17: Reduce block (12), cc=2
+    // 18: Reduce block (12), cc=3
+    // 19: Reduce paren_group (13), cc=2
+    // 20: Reduce paren_group (13), cc=3
+    // 21: Reduce bracket_group (14), cc=2
+    // 22: Reduce bracket_group (14), cc=3
+    // 23: ShiftExtra   (comment)
+    let action_items: u32 = 23
     let action_entries: u32 = action_items + 1
 
     let cells: Vec<u16> = Vec.filled(STATE_COUNT * SYM_COUNT, 0)
 
+    // Shift `comment` (8) as an extra token in every valid parse state (1..21).
+    for st in 1..STATE_COUNT {
+        set_cell(mut cells, st, COMMENT_SYM, 23)
+    }
+
     // State 1: start
     set_cell(mut cells, 1, 0, 12) // EOF -> Reduce source_file cc=0
     set_item_shifts_and_gotos(mut cells, 1, 7, 8)
-    set_cell(mut cells, 1, 8, 2) // goto source_file -> 2
+    set_cell(mut cells, 1, 9, 2) // goto source_file -> 2
 
     // State 2: S' -> source_file .
     set_cell(mut cells, 2, 0, 11) // Accept
@@ -896,8 +928,8 @@ priv fn build_block_grammar_bstb() -> Vec<u8> {
     // State 21: bracket_group -> '[' items ']' .
     set_reduce_all_tokens(mut cells, 21, 22)
 
-    // Build ASCII runs for the 14-state lexer DFA:
-    //  0: start (skip ws, dispatch delims/string/slash/atom)
+    // Build ASCII runs for the 17-state lexer DFA:
+    //  0: start (skip ws, dispatch delims/string/char/slash/atom)
     //  1: accept EOF (0)
     //  2: accept '{' (1)
     //  3: accept '}' (2)
@@ -908,24 +940,26 @@ priv fn build_block_grammar_bstb() -> Vec<u8> {
     //  8: inside "..." string
     //  9: after '\' escape inside "..."
     // 10: saw '/' (accepts atom 7; '/' enters comment state 11)
-    // 11: inside '//' line comment (skip until '\n')
+    // 11: inside '//' line comment (accepts hidden extra `comment` 8 until '\n' or EOF)
     // 12: atom run (accepts atom 7)
-    // 13: completed "..." string (accepts atom 7)
+    // 13: completed "..." or '...' literal (accepts atom 7)
+    // 14: saw '\'' (accepts atom 7 for lifetimes like `'a`; next char enters 15 or escape 16)
+    // 15: saw `'c` or `'\c` (closing '\'' completes literal in state 13)
+    // 16: saw `'\` (escaped char inside char literal -> state 15)
     let skip0 = tree_sitter.LEX_SKIP_FLAG | 0u16
-    let skip1 = tree_sitter.LEX_SKIP_FLAG | 1u16
-    let skip11 = tree_sitter.LEX_SKIP_FLAG | 11u16
     let no_acc = tree_sitter.LEX_NO_ACCEPT
     let no_tr = tree_sitter.LEX_NO_TRANS
 
     let runs: Vec<u8> = []
-    // State 0 runs (17 runs, starting at index 0):
+    // State 0 runs (20 runs, starting at index 0):
     let s0_start: u32 = 0
     push_ascii_run(mut runs, 9, 10, skip0)     // \t, \n
     push_ascii_run(mut runs, 13, 13, skip0)    // \r
     push_ascii_run(mut runs, 32, 32, skip0)    // space
     push_ascii_run(mut runs, 33, 33, 12)       // '!'
     push_ascii_run(mut runs, 34, 34, 8)        // '"'
-    push_ascii_run(mut runs, 35, 39, 12)       // '#'..'\''
+    push_ascii_run(mut runs, 35, 38, 12)       // '#'..'&'
+    push_ascii_run(mut runs, 39, 39, 14)       // '\''
     push_ascii_run(mut runs, 40, 40, 4)        // '('
     push_ascii_run(mut runs, 41, 41, 5)        // ')'
     push_ascii_run(mut runs, 42, 46, 12)       // '*'..'.'
@@ -939,7 +973,7 @@ priv fn build_block_grammar_bstb() -> Vec<u8> {
     push_ascii_run(mut runs, 124, 124, 12)     // '|'
     push_ascii_run(mut runs, 125, 125, 3)      // '}'
     push_ascii_run(mut runs, 126, 126, 12)     // '~'
-    let s0_len: u32 = 19
+    let s0_len: u32 = 20
 
     // State 8 (inside string): everything 1..127 except \n (10), " (34), \ (92)
     let s8_start = s0_start + s0_len
@@ -957,22 +991,21 @@ priv fn build_block_grammar_bstb() -> Vec<u8> {
     push_ascii_run(mut runs, 11, 127, 8)
     let s9_len: u32 = 2
 
-    // State 10 (saw '/'): second '/' enters line comment
+    // State 10 (saw '/'): second '/' enters non-skip comment token state 11
     let s10_start = s9_start + s9_len
-    push_ascii_run(mut runs, 47, 47, skip11)
+    push_ascii_run(mut runs, 47, 47, 11)
     let s10_len: u32 = 1
 
-    // State 11 (line comment): skip everything until '\n'
+    // State 11 (line comment, accepts comment 8): consume until '\n' (stops before '\n')
     let s11_start = s10_start + s10_len
-    push_ascii_run(mut runs, 1, 9, skip11)
-    push_ascii_run(mut runs, 10, 10, skip0)
-    push_ascii_run(mut runs, 11, 127, skip11)
-    let s11_len: u32 = 3
+    push_ascii_run(mut runs, 1, 9, 11)
+    push_ascii_run(mut runs, 11, 127, 11)
+    let s11_len: u32 = 2
 
-    // State 12 (atom continuation): printable ASCII excluding delimiters, '"', '/'
+    // State 12 (atom continuation): printable ASCII excluding delimiters, '"', '\'', '/'
     let s12_start = s11_start + s11_len
     push_ascii_run(mut runs, 33, 33, 12)
-    push_ascii_run(mut runs, 35, 39, 12)
+    push_ascii_run(mut runs, 35, 38, 12)
     push_ascii_run(mut runs, 42, 46, 12)
     push_ascii_run(mut runs, 48, 90, 12)
     push_ascii_run(mut runs, 92, 92, 12)
@@ -981,10 +1014,30 @@ priv fn build_block_grammar_bstb() -> Vec<u8> {
     push_ascii_run(mut runs, 126, 126, 12)
     let s12_len: u32 = 8
 
-    let total_ascii_runs = s12_start + s12_len
+    // State 14 (saw '\''): any non-newline, non-'\'' char -> 15; '\\' -> 16
+    let s14_start = s12_start + s12_len
+    push_ascii_run(mut runs, 1, 9, 15)
+    push_ascii_run(mut runs, 11, 38, 15)
+    push_ascii_run(mut runs, 40, 91, 15)
+    push_ascii_run(mut runs, 92, 92, 16)
+    push_ascii_run(mut runs, 93, 127, 15)
+    let s14_len: u32 = 5
+
+    // State 15 (saw `'c` or `'\c`): closing '\'' -> 13 (atom)
+    let s15_start = s14_start + s14_len
+    push_ascii_run(mut runs, 39, 39, 13)
+    let s15_len: u32 = 1
+
+    // State 16 (saw `'\`): any non-newline char -> 15
+    let s16_start = s15_start + s15_len
+    push_ascii_run(mut runs, 1, 9, 15)
+    push_ascii_run(mut runs, 11, 127, 15)
+    let s16_len: u32 = 2
+
+    let total_ascii_runs = s16_start + s16_len
 
     // Assemble .bstb v2 binary buffer
-    let out = Vec.with_capacity<u8>(1024)
+    let out = Vec.with_capacity<u8>(1280)
     out.push_str("BSTB")
     push_u32s(mut out, [BSTB_VERSION, BSTB_ABI])
     out.resize_u8(BSTB_HEADER_BYTES, 0)
@@ -993,7 +1046,7 @@ priv fn build_block_grammar_bstb() -> Vec<u8> {
     out.put_u32_le(HDR_TOKENS, TOK_COUNT.to_u32())
     out.put_u32_le(HDR_STATES, STATE_COUNT.to_u32())
     out.put_u32_le(HDR_LARGE_STATES, STATE_COUNT.to_u32())
-    out.put_u32_le(HDR_LEX_STATES, 14)
+    out.put_u32_le(HDR_LEX_STATES, 17)
     out.put_u32_le(HDR_LEX_ASCII, total_ascii_runs)
     out.put_u32_le(HDR_ACTION_ENTRIES, action_entries)
     out.put_u32_le(HDR_ACTION_ITEMS, action_items)
@@ -1005,7 +1058,7 @@ priv fn build_block_grammar_bstb() -> Vec<u8> {
     let rle_len = push_rle_zeros(mut out, cells.view_of())
     out.put_u32_le(HDR_RLE_LEN, rle_len)
 
-    // Symbol metadata (14 symbols)
+    // Symbol metadata (15 symbols)
     out.push_bytes([
         0u8,
         tree_sitter.META_VISIBLE,
@@ -1015,6 +1068,7 @@ priv fn build_block_grammar_bstb() -> Vec<u8> {
         tree_sitter.META_VISIBLE,
         tree_sitter.META_VISIBLE,
         META_VIS_NAMED,
+        0u8,
         META_VIS_NAMED,
         0u8,
         0u8,
@@ -1023,9 +1077,9 @@ priv fn build_block_grammar_bstb() -> Vec<u8> {
         META_VIS_NAMED,
     ])
 
-    // Symbol names (14) + empty field[0] name
-    let sym_names: [str; 14] = [
-        "end", "{", "}", "(", ")", "[", "]", "atom",
+    // Symbol names (15) + empty field[0] name
+    let sym_names: [str; 15] = [
+        "end", "{", "}", "(", ")", "[", "]", "atom", "comment",
         "source_file", "items", "item", "block", "paren_group", "bracket_group",
     ]
     for name in sym_names {
@@ -1038,13 +1092,13 @@ priv fn build_block_grammar_bstb() -> Vec<u8> {
         push_u16s(mut out, [0u16, 0, 0])
     }
 
-    // Action entries: 0 is empty, 1..=22 map 1:1 to actions 0..21
+    // Action entries: 0 is empty, 1..=23 map 1:1 to actions 0..22
     push_action_entry(mut out, 0, 0, 0)
     for ai in 0..action_items {
         push_action_entry(mut out, ai, 1, 1)
     }
 
-    // Actions (22 items matching entry IDs 1..=22)
+    // Actions (23 items matching entry IDs 1..=23)
     push_shift(mut out, 3)         // 1
     push_shift(mut out, 4)         // 2
     push_shift(mut out, 5)         // 3
@@ -1056,33 +1110,37 @@ priv fn build_block_grammar_bstb() -> Vec<u8> {
     push_shift(mut out, 20)        // 9
     push_shift(mut out, 21)        // 10
     push_accept(mut out)           // 11
-    push_reduce(mut out, 8, 0)     // 12: source_file -> ε
-    push_reduce(mut out, 8, 1)     // 13: source_file -> items
-    push_reduce(mut out, 9, 1)     // 14: items -> item
-    push_reduce(mut out, 9, 2)     // 15: items -> items item
-    push_reduce(mut out, 10, 1)    // 16: item -> ...
-    push_reduce(mut out, 11, 2)    // 17: block -> '{' '}'
-    push_reduce(mut out, 11, 3)    // 18: block -> '{' items '}'
-    push_reduce(mut out, 12, 2)    // 19: paren_group -> '(' ')'
-    push_reduce(mut out, 12, 3)    // 20: paren_group -> '(' items ')'
-    push_reduce(mut out, 13, 2)    // 21: bracket_group -> '[' ']'
-    push_reduce(mut out, 13, 3)    // 22: bracket_group -> '[' items ']'
+    push_reduce(mut out, 9, 0)     // 12: source_file -> ε
+    push_reduce(mut out, 9, 1)     // 13: source_file -> items
+    push_reduce(mut out, 10, 1)    // 14: items -> item
+    push_reduce(mut out, 10, 2)    // 15: items -> items item
+    push_reduce(mut out, 11, 1)    // 16: item -> ...
+    push_reduce(mut out, 12, 2)    // 17: block -> '{' '}'
+    push_reduce(mut out, 12, 3)    // 18: block -> '{' items '}'
+    push_reduce(mut out, 13, 2)    // 19: paren_group -> '(' ')'
+    push_reduce(mut out, 13, 3)    // 20: paren_group -> '(' items ')'
+    push_reduce(mut out, 14, 2)    // 21: bracket_group -> '[' ']'
+    push_reduce(mut out, 14, 3)    // 22: bracket_group -> '[' items ']'
+    push_shift_extra(mut out)      // 23: shift extra `comment`
 
-    // Main lex DFA: 14 states
-    push_lex_state(mut out, no_acc, 1, 12, s0_start, s0_len)         // 0: start
-    push_lex_state(mut out, tree_sitter.SYM_EOF, no_tr, no_tr, 0, 0) // 1: EOF
-    push_lex_state(mut out, 1, no_tr, no_tr, 0, 0)                   // 2: '{'
-    push_lex_state(mut out, 2, no_tr, no_tr, 0, 0)                   // 3: '}'
-    push_lex_state(mut out, 3, no_tr, no_tr, 0, 0)                   // 4: '('
-    push_lex_state(mut out, 4, no_tr, no_tr, 0, 0)                   // 5: ')'
-    push_lex_state(mut out, 5, no_tr, no_tr, 0, 0)                   // 6: '['
-    push_lex_state(mut out, 6, no_tr, no_tr, 0, 0)                   // 7: ']'
-    push_lex_state(mut out, no_acc, no_tr, 8, s8_start, s8_len)      // 8: string body
-    push_lex_state(mut out, no_acc, no_tr, 8, s9_start, s9_len)      // 9: string escape
-    push_lex_state(mut out, 7, no_tr, no_tr, s10_start, s10_len)     // 10: '/'
-    push_lex_state(mut out, no_acc, skip1, skip11, s11_start, s11_len) // 11: '//' comment
-    push_lex_state(mut out, 7, no_tr, 12, s12_start, s12_len)        // 12: atom
-    push_lex_state(mut out, 7, no_tr, no_tr, 0, 0)                   // 13: string end
+    // Main lex DFA: 17 states
+    push_lex_state(mut out, no_acc, 1, 12, s0_start, s0_len)          // 0: start
+    push_lex_state(mut out, tree_sitter.SYM_EOF, no_tr, no_tr, 0, 0)  // 1: EOF
+    push_lex_state(mut out, 1, no_tr, no_tr, 0, 0)                    // 2: '{'
+    push_lex_state(mut out, 2, no_tr, no_tr, 0, 0)                    // 3: '}'
+    push_lex_state(mut out, 3, no_tr, no_tr, 0, 0)                    // 4: '('
+    push_lex_state(mut out, 4, no_tr, no_tr, 0, 0)                    // 5: ')'
+    push_lex_state(mut out, 5, no_tr, no_tr, 0, 0)                    // 6: '['
+    push_lex_state(mut out, 6, no_tr, no_tr, 0, 0)                    // 7: ']'
+    push_lex_state(mut out, no_acc, no_tr, 8, s8_start, s8_len)       // 8: string body
+    push_lex_state(mut out, no_acc, no_tr, 8, s9_start, s9_len)       // 9: string escape
+    push_lex_state(mut out, 7, no_tr, no_tr, s10_start, s10_len)      // 10: '/'
+    push_lex_state(mut out, 8, no_tr, 11, s11_start, s11_len)         // 11: '//' comment
+    push_lex_state(mut out, 7, no_tr, 12, s12_start, s12_len)         // 12: atom
+    push_lex_state(mut out, 7, no_tr, no_tr, 0, 0)                    // 13: literal end
+    push_lex_state(mut out, 7, no_tr, 15, s14_start, s14_len)         // 14: '\''
+    push_lex_state(mut out, no_acc, no_tr, no_tr, s15_start, s15_len) // 15: char body
+    push_lex_state(mut out, no_acc, no_tr, 15, s16_start, s16_len)    // 16: char escape
 
     // ASCII runs table
     out.push_bytes(runs.view_of())

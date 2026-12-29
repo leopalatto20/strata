@@ -495,6 +495,22 @@ pub fn BuildingAnimator.retarget(
     let scale = if std.f32.is_finite(height_scale) && height_scale > 0.0 { height_scale } else { 1.0 }
     let any_moving = false
 
+    // Compute refactor bursts against pre-edit `slot.prev_lines` before overwriting it below.
+    for ch in changes {
+        let ix = ch.file_id.to_u64()
+        if ix >= anim.slots.len() {
+            continue
+        }
+        let intensity = refactor_burst_intensity(ch, anim.slots[ix].prev_lines)
+        if intensity > BURST_SETTLE_EPS {
+            let slot = anim.slots[ix]
+            let next_x = std.f32.max(slot.burst.x, intensity)
+            slot.burst = motion.Value { x: next_x, v: 0.0, to: 0.0 }
+            anim.slots[ix] = slot
+            any_moving = true
+        }
+    }
+
     for i in 0..anim.slots.len() {
         let fid = i.to_u32()
         let slot = anim.slots[i]
@@ -532,21 +548,6 @@ pub fn BuildingAnimator.retarget(
             any_moving = true
         }
         anim.slots[i] = slot
-    }
-
-    for ch in changes {
-        let ix = ch.file_id.to_u64()
-        if ix >= anim.slots.len() {
-            continue
-        }
-        let intensity = refactor_burst_intensity(ch, anim.slots[ix].prev_lines)
-        if intensity > BURST_SETTLE_EPS {
-            let slot = anim.slots[ix]
-            let next_x = std.f32.max(slot.burst.x, intensity)
-            slot.burst = motion.Value { x: next_x, v: 0.0, to: 0.0 }
-            anim.slots[ix] = slot
-            any_moving = true
-        }
     }
 
     anim.active = any_moving

@@ -63,12 +63,24 @@ test "tree_sitter block grammar loads and distinguishes flat vs deeply nested AS
     assert m_nested.height_factor >= MIN_HEIGHT_FACTOR && m_nested.height_factor <= MAX_HEIGHT_FACTOR
 }
 
-test "tree_sitter ignores braces inside strings and line comments and handles malformed code" {
+test "tree_sitter ignores braces inside strings, char literals, and line comments and handles malformed code" {
     let scorer = AstScorer.new()
     let commented = "let s = \"{{{{[[(( ))]]}}}}\"\n// {{{{{{ nested comment braces\nlet x = 42\n"
     let m = scorer.score("src/comments.rs", std.bytes.of_str(commented).view_of())
     assert m.method == ComplexityMethod.TreeSitter
     assert m.max_depth == 1
+
+    // Char literals ('"', '{', '(', '[', '\'') and '// {{{{\n"' do not corrupt brace depth or lifetimes.
+    let chars_and_comment = "let q = '\"'\nlet b = '{'\nlet p = '('\nlet k = '['\nlet e = '\\''\nlet r: &'a str = \"ok\"\n// {{{{\nlet tail = \"done\"\n"
+    let mc = scorer.score("src/chars.rs", std.bytes.of_str(chars_and_comment).view_of())
+    assert mc.method == ComplexityMethod.TreeSitter
+    assert mc.max_depth == 1
+
+    // Line comment ending with an unclosed quote on the next line still keeps comment braces out of AST.
+    let comment_then_quote = "let a = 1\n// {{{{\n\"\n"
+    let mq = scorer.score("src/comment_quote.blood", std.bytes.of_str(comment_then_quote).view_of())
+    assert mq.method == ComplexityMethod.TreeSitter
+    assert mq.max_depth == 1
 
     // Unbalanced braces recover cleanly without panicking and produce finite bounded factors.
     let malformed = "fn broken( { [ x\n"
@@ -358,5 +370,44 @@ test "app loads complexity factors and steps AnimTick springs to convergence" {
             assert !m.anim.is_animating()
             assert steps < 300
         }
+    }
+}
+
+test "consecutive scrubs reuse the active AnimTick chain without starving springs" {
+    provide { std.sys.SystemFs } {
+        let (vw, vh) = strata.app.viewport_for(strata.app.WINDOW_W, strata.app.WINDOW_H)
+        let m = strata.app.load(".", vw, vh)?
+        if m.timeline.len() < 3 {
+            return
+        }
+
+        // First scrub starts the AnimTick chain.
+        let cmds1 = ui.Cmds.new<strata.app.Msg>()
+        strata.app.update(mut m, strata.app.Msg.Scrub(.StepBack), mut cmds1)
+        let gen1: Option<u64> = .None
+        while cmds1.pop() is .Some(eff) {
+            if eff is ui.Effect.After { msg: .AnimTick(g), .. } {
+                gen1 = .Some(g)
+            }
+        }
+        let .Some(g1) = gen1 else { assert false; return }
+        assert m.anim.is_animating()
+
+        // Second consecutive scrub before the first AnimTick fires must not schedule a second timer.
+        let cmds2 = ui.Cmds.new<strata.app.Msg>()
+        strata.app.update(mut m, strata.app.Msg.Scrub(.StepBack), mut cmds2)
+        let second_anim_tick = false
+        while cmds2.pop() is .Some(eff) {
+            if eff is ui.Effect.After { msg: .AnimTick(_), .. } {
+                second_anim_tick = true
+            }
+        }
+        assert !second_anim_tick
+
+        // The original generation advances the spring on its first tick.
+        let rev_before = m.anim.revision
+        let tick_cmds = ui.Cmds.new<strata.app.Msg>()
+        strata.app.update(mut m, strata.app.Msg.AnimTick(g1), mut tick_cmds)
+        assert m.anim.revision > rev_before
     }
 }

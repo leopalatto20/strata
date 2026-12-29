@@ -193,6 +193,8 @@ pub struct Model {
     pub anim: strata.render.BuildingAnimator
     /// Generation counter for `Msg.AnimTick`.
     priv anim_gen: u64
+    /// True while a `Msg.AnimTick(anim_gen)` chain is actively scheduled.
+    priv anim_ticking: bool
     /// Tallest building anywhere in history, for camera fitting.
     priv max_height: f32
     priv scene_key: Option<SceneKey>
@@ -267,6 +269,7 @@ pub fn Model.new(
         complexity: strata.complexity.ComplexityCache.new(files),
         anim: strata.render.BuildingAnimator.new(files),
         anim_gen: 0,
+        anim_ticking: false,
         max_height,
         scene_key: .None,
     }
@@ -288,6 +291,8 @@ pub fn Model.init_complexity(mut m: Model) needs { std.sys.Fs } {
     }
     m.max_height = max_h
     m.anim.snap_to(m.state, m.timeline.files, m.complexity.factors(), 1.0, m.lens, strata.lens.DEFAULT_HEAT_DECAY)
+    m.anim_ticking = false
+    m.anim_gen += 1
     m.fit()
     let _ = m.sync_scene()
 }
@@ -653,8 +658,14 @@ priv fn schedule_hud_sync(mut m: Model, mut cmds: ui.Cmds<Msg>) {
 
 priv fn schedule_anim_sync(mut m: Model, mut cmds: ui.Cmds<Msg>) {
     if m.anim.is_animating() {
+        if !m.anim_ticking {
+            m.anim_gen += 1
+            m.anim_ticking = true
+            cmds.after(std.time.millis(strata.render.ANIM_TICK_MS.to_i64()), Msg.AnimTick(m.anim_gen))
+        }
+    } else if m.anim_ticking {
+        m.anim_ticking = false
         m.anim_gen += 1
-        cmds.after(std.time.millis(strata.render.ANIM_TICK_MS.to_i64()), Msg.AnimTick(m.anim_gen))
     }
 }
 
@@ -715,8 +726,19 @@ pub fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             }
         }
         .AnimTick(gen) => {
-            if gen == m.anim_gen && m.anim.step(strata.render.ANIM_DT) {
-                cmds.after(std.time.millis(strata.render.ANIM_TICK_MS.to_i64()), Msg.AnimTick(gen))
+            if gen == m.anim_gen && m.anim_ticking {
+                if m.anim.step(strata.render.ANIM_DT) {
+                    cmds.after(std.time.millis(strata.render.ANIM_TICK_MS.to_i64()), Msg.AnimTick(gen))
+                } else {
+                    m.anim_ticking = false
+                }
+                let _ = m.sync_scene()
+                if m.hover.is_some() && !m.drag.pressed {
+                    let next_hover = m.hit(m.hover_x, m.hover_y)
+                    if next_hover != m.hover {
+                        m.hover = next_hover
+                    }
+                }
             }
         }
         .ClearFocus => {
