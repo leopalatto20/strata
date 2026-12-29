@@ -523,7 +523,7 @@ pub fn Palette.update(mut p: Palette, move msg: JumpMsg, idx: JumpIndex) -> Pale
                 idle
             }
         }
-        .Noop => idle
+        .Noop => PaletteOut { jumped: .None, focus_input: p.open, blur_input: false }
     }
 }
 
@@ -581,6 +581,8 @@ pub fn draw_palette(mut v: ui.View<JumpMsg>, p: Palette, idx: JumpIndex, win_w: 
     v.col("backdrop", ui.Box { h: .Fill, align: .Center, style: backdrop_st }) { mut v =>
         v.on_click(JumpMsg.Close)
         v.key(ui.KeyIn.Escape, ui.Mods {}, JumpMsg.Close)
+        v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, JumpMsg.Close)
+        v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { ctrl: true }, JumpMsg.Close)
         v.key(ui.KeyIn.Down, ui.Mods {}, JumpMsg.MoveSelection(1))
         v.key(ui.KeyIn.Up, ui.Mods {}, JumpMsg.MoveSelection(-1))
         v.key(ui.KeyIn.Enter, ui.Mods {}, JumpMsg.Confirm)

@@ -296,6 +296,7 @@ pub fn Model.fit(mut m: Model) {
     m.cam = fit_camera(m.layout.world_w, m.layout.world_h, m.max_height, m.viewport_w, m.viewport_h)
     m.fit_zoom = m.cam.zoom
     m.camera_moved = false
+    m.cam_animate = false
 }
 
 /// File id of the hovered building, if any.

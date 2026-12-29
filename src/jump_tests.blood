@@ -378,6 +378,17 @@ test "headless Cmd+K jumping to an author seeks their latest commit and focuses 
     }
 }
 
+priv fn tri_centroid(tris: [ui.engine.TriInst]) -> (f32, f32) {
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    for t in tris {
+        sx += std.simd.f32x2.lane(t.a, 0)
+        sy += std.simd.f32x2.lane(t.a, 1)
+    }
+    let n = std.num.max(tris.len(), 1).to_f32()
+    (sx / n, sy / n)
+}
+
 test "camera fly-to animates smoothly through v.spring under Full motion preference" {
     provide { std.sys.SystemFs } {
         let m = app_fixture()?
@@ -387,6 +398,8 @@ test "camera fly-to animates smoothly through v.spring under Full motion prefere
 
         // Initial frame seeds the camera springs at fit_camera.
         let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+        assert w.slab.shown.tris.len() > 0
+        let (pre_x, pre_y) = tri_centroid(w.slab.shown.tris)
 
         // Trigger a fly-to via Cmd+K -> query -> Enter so the scene drives the spring.
         let cmd = ui.Mods { cmd: true }
@@ -401,11 +414,17 @@ test "camera fly-to animates smoothly through v.spring under Full motion prefere
         // Step midway through the 450 ms spring, then past settle (1.5 s).
         w.input_with(mut m, ui.Input.Tick { now_ns: 150000000 }, strata.app.view, scene_on)
         let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
-        assert w.slab.shown.tris.len() >= m.stats.total_tris
+        assert w.slab.shown.tris.len() > 0
+        let (mid_x, mid_y) = tri_centroid(w.slab.shown.tris)
 
         w.input_with(mut m, ui.Input.Tick { now_ns: 1500000000 }, strata.app.view, scene_on)
         let _ = w.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
-        assert w.slab.shown.tris.len() >= m.stats.total_tris
+        assert w.slab.shown.tris.len() > 0
+        let (end_x, end_y) = tri_centroid(w.slab.shown.tris)
+
+        assert !approx(pre_x, mid_x, 0.5) || !approx(pre_y, mid_y, 0.5)
+        assert !approx(mid_x, end_x, 0.5) || !approx(mid_y, end_y, 0.5)
+        assert !approx(pre_x, end_x, 0.5) || !approx(pre_y, end_y, 0.5)
         assert fake.presented >= presented_before + 3
     }
 }
