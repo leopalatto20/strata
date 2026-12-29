@@ -487,6 +487,8 @@ pub struct HudOdometers {
     pub hot: motion.Odometer
     /// Generation of the active HUD animation tick chain; stale ticks are ignored.
     pub anim_gen: u64
+    /// True while a `HudTick(anim_gen)` chain is actively scheduled.
+    priv ticking: bool
 }
 
 /// Builds resting odometers sized for `t`'s peak file count and peak total LOC, initialized to `hud`.
@@ -507,6 +509,7 @@ pub fn HudOdometers.for_timeline(t: strata.Timeline, hud: CommitHud) -> HudOdome
         loc: make_odometer(hud.total_loc, loc_cols),
         hot: make_odometer(hud.hot_files, hot_cols),
         anim_gen: 0,
+        ticking: false,
     }
 }
 
@@ -515,16 +518,26 @@ pub fn HudOdometers.is_moving(o: HudOdometers) -> bool {
     o.files.is_moving() || o.loc.is_moving() || o.hot.is_moving()
 }
 
-/// Retargets all three odometers to `hud`. When `reduced` is `false` and at least one wheel
-/// starts moving, bumps `anim_gen` and returns `.Some(anim_gen)` to schedule a `HudTick`.
+/// Retargets all three odometers to `hud`. Starts a new `HudTick(anim_gen)` chain only when
+/// wheels begin moving and no chain is already ticking; if already ticking, returns `.None` so
+/// the existing chain continues advancing smoothly.
 pub fn HudOdometers.set_hud(mut o: HudOdometers, hud: CommitHud, reduced: bool = false) -> Option<u64> {
     update_odometer(mut o.files, hud.live_files, reduced)
     update_odometer(mut o.loc, hud.total_loc, reduced)
     update_odometer(mut o.hot, hud.hot_files, reduced)
     if o.is_moving() {
-        o.anim_gen += 1
-        .Some(o.anim_gen)
+        if !o.ticking {
+            o.anim_gen += 1
+            o.ticking = true
+            .Some(o.anim_gen)
+        } else {
+            .None
+        }
     } else {
+        if o.ticking {
+            o.ticking = false
+            o.anim_gen += 1
+        }
         .None
     }
 }
@@ -540,12 +553,13 @@ pub fn HudOdometers.advance(mut o: HudOdometers, dt: f32) -> bool {
 /// Handles one `ScrubMsg.HudTick(gen)` step. Returns `.Some(gen)` to schedule the next frame
 /// if any wheel is still moving, or `.None` once settled (or when `gen` is stale).
 pub fn HudOdometers.tick(mut o: HudOdometers, gen: u64) -> Option<u64> {
-    if gen != o.anim_gen {
+    if !o.ticking || gen != o.anim_gen {
         return .None
     }
     if o.advance(HUD_TICK_MS.to_f32() / 1000.0) {
         .Some(gen)
     } else {
+        o.ticking = false
         .None
     }
 }

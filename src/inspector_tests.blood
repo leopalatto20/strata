@@ -235,9 +235,11 @@ test "headless syntax-highlighted diff renders colored token runs and caches dif
 
         // Verify the cached diff has real syntax-highlighted hunks.
         let has_hunks = false
+        let rendered_rows: u64 = 0
         if m.inspector.current_diff() is .Some(.Loaded(d)) {
             assert !d.is_binary && !d.is_too_large
             has_hunks = !d.hunks.is_empty() && d.total_lines() > 0
+            rendered_rows = std.num.min(d.total_lines(), MAX_RENDERED_DIFF_LINES)
         }
         assert has_hunks
 
@@ -255,6 +257,17 @@ test "headless syntax-highlighted diff renders colored token runs and caches dif
             .child("diff_scroll")
         assert w.slab.shown.find(scroll_id).is_some()
         assert sh.core.fb.runs.len() > 20
+
+        // Every rendered diff row stays single-line height (long lines clip rather than wrap).
+        let checked_rows: u64 = 0
+        for r in 0..rendered_rows {
+            if w.slab.shown.find(scroll_id.index(r)) is .Some(rix) {
+                let rh = w.slab.shown.presented[rix].h
+                assert rh > 0.0 && rh <= 24.0
+                checked_rows += 1
+            }
+        }
+        assert checked_rows > 0
 
         let w_fake = ui.Scene.open<strata.app.Msg>(256, strata.app.WINDOW_W, strata.app.WINDOW_H)
         w_fake.prefer(.Instant)
@@ -337,6 +350,26 @@ test "bottom HUD rolling-number odometers render headless and animate smoothly o
         let .Some(active_gen) = gen else { assert false; return }
         assert m.hud_odometers.tick(active_gen + 99) is .None
 
+        // Retargeting while already ticking does not spawn a duplicate HudTick or bump anim_gen;
+        // the existing active_gen chain drives the wheels to the new target.
+        let final_hud = root_hud
+        if m.timeline.len() > 1 {
+            let retarget_cmds = send(mut m, strata.app.Msg.Scrub(.StepForward))
+            assert m.state.commit_ix == 1
+            let spawned_dup = false
+            while retarget_cmds.pop() is .Some(eff) {
+                if eff is ui.Effect.After { msg: .Scrub(.HudTick(_)), .. } {
+                    spawned_dup = true
+                }
+            }
+            assert !spawned_dup
+            assert m.hud_odometers.anim_gen == active_gen
+            final_hud = strata.scrubber.hud_for(m.timeline, m.state, strata.lens.DEFAULT_HEAT_DECAY)
+            assert m.hud_odometers.files.target() == final_hud.live_files
+            assert m.hud_odometers.loc.target() == final_hud.total_loc
+            assert m.hud_odometers.hot.target() == final_hud.hot_files
+        }
+
         // Render mid-animation frame and drive ticks until all wheels settle.
         let _ = w.step_with(m, mut sh, ui.OutlineText {}, strata.app.view)
         assert sh.core.fb.runs.len() > 0
@@ -347,8 +380,8 @@ test "bottom HUD rolling-number odometers render headless and animate smoothly o
             steps += 1
         }
         assert !m.hud_odometers.is_moving() && steps > 0
-        assert m.hud_odometers.files.label() == "${root_hud.live_files}"
-        assert m.hud_odometers.loc.label() == "${root_hud.total_loc}"
-        assert m.hud_odometers.hot.label() == "${root_hud.hot_files}"
+        assert m.hud_odometers.files.label() == "${final_hud.live_files}"
+        assert m.hud_odometers.loc.label() == "${final_hud.total_loc}"
+        assert m.hud_odometers.hot.label() == "${final_hud.hot_files}"
     }
 }

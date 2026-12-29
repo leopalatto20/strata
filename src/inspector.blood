@@ -573,23 +573,23 @@ priv struct ToneStyles {
 priv fn make_tone_styles<Msg>(mut v: ui.View<Msg>) -> ToneStyles {
     let mono = ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.84 }
     ToneStyles {
-        plain: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Plain).to_color(1.0)), font: mono }),
-        space: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Space).to_color(1.0)), font: mono }),
-        keyword: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Keyword).to_color(1.0)), font: mono }),
-        string_lit: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.StringLit).to_color(1.0)), font: mono }),
-        comment: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Comment).to_color(1.0)), font: mono }),
-        number: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Number).to_color(1.0)), font: mono }),
-        type_name: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Type).to_color(1.0)), font: mono }),
-        function: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Function).to_color(1.0)), font: mono }),
-        property: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Property).to_color(1.0)), font: mono }),
-        parameter: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Parameter).to_color(1.0)), font: mono }),
-        variable: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Variable).to_color(1.0)), font: mono }),
-        constant: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Constant).to_color(1.0)), font: mono }),
-        operator: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Operator).to_color(1.0)), font: mono }),
-        punctuation: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Punctuation).to_color(1.0)), font: mono }),
-        addition: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Addition).to_color(1.0)), font: mono }),
-        deletion: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Deletion).to_color(1.0)), font: mono }),
-        info: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Info).to_color(1.0)), font: mono }),
+        plain: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Plain).to_color(1.0)), font: mono, text_trim: .Cap }),
+        space: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Space).to_color(1.0)), font: mono, text_trim: .Cap }),
+        keyword: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Keyword).to_color(1.0)), font: mono, text_trim: .Cap }),
+        string_lit: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.StringLit).to_color(1.0)), font: mono, text_trim: .Cap }),
+        comment: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Comment).to_color(1.0)), font: mono, text_trim: .Cap }),
+        number: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Number).to_color(1.0)), font: mono, text_trim: .Cap }),
+        type_name: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Type).to_color(1.0)), font: mono, text_trim: .Cap }),
+        function: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Function).to_color(1.0)), font: mono, text_trim: .Cap }),
+        property: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Property).to_color(1.0)), font: mono, text_trim: .Cap }),
+        parameter: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Parameter).to_color(1.0)), font: mono, text_trim: .Cap }),
+        variable: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Variable).to_color(1.0)), font: mono, text_trim: .Cap }),
+        constant: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Constant).to_color(1.0)), font: mono, text_trim: .Cap }),
+        operator: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Operator).to_color(1.0)), font: mono, text_trim: .Cap }),
+        punctuation: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Punctuation).to_color(1.0)), font: mono, text_trim: .Cap }),
+        addition: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Addition).to_color(1.0)), font: mono, text_trim: .Cap }),
+        deletion: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Deletion).to_color(1.0)), font: mono, text_trim: .Cap }),
+        info: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Info).to_color(1.0)), font: mono, text_trim: .Cap }),
     }
 }
 
@@ -928,6 +928,7 @@ priv fn draw_diff_hunks(mut v: ui.View<InspectorMsg>, diff: strata.history_diff.
         color: .Some(ui.Color.from_rgb(TEXT_DIM, 1.0)),
         font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.84 },
     })
+    let code_clip_st = v.style(ui.Style { clip_children: true })
 
     let rendered: u64 = 0
     let row_id: u64 = 0
@@ -952,15 +953,19 @@ priv fn draw_diff_hunks(mut v: ui.View<InspectorMsg>, diff: strata.history_diff.
             }
             v.row_ix(row_id, ui.Box { h: .Hug, gap: 0.0, align: .Center, style: row_st }) { mut v =>
                 v.text_box("ln", num_txt, .Fixed(30.0), .Hug, gutter_st)
-                v.text_box("sg", " $sign ", .Hug, .Hug, sign_st)
-                if line.text.is_empty() || line.spans.is_empty() {
-                    let txt = if line.text.is_empty() { " " } else { line.text }
-                    v.text_box("txt", txt, .Hug, .Hug, tones.plain)
-                } else {
-                    for s_ix in 0..line.spans.len() {
-                        let sp = line.spans[s_ix]
-                        if sp.start < sp.end && sp.end <= line.text.len() {
-                            v.text_box("t$s_ix", line.text[sp.start..sp.end], .Hug, .Hug, tones.get(sp.tone))
+                v.text_box("sg", " $sign ", .Fixed(22.0), .Hug, sign_st)
+                v.row("code_clip", ui.Box { w: .Fill, h: .Hug, style: code_clip_st }) { mut v =>
+                    v.row("code", ui.Box { w: .Fixed(2400.0), h: .Hug, gap: 0.0, align: .Center }) { mut v =>
+                        if line.text.is_empty() || line.spans.is_empty() {
+                            let txt = if line.text.is_empty() { " " } else { line.text }
+                            v.text_box("txt", txt, .Hug, .Hug, tones.plain)
+                        } else {
+                            for s_ix in 0..line.spans.len() {
+                                let sp = line.spans[s_ix]
+                                if sp.start < sp.end && sp.end <= line.text.len() {
+                                    v.text_box("t$s_ix", line.text[sp.start..sp.end], .Hug, .Hug, tones.get(sp.tone))
+                                }
+                            }
                         }
                     }
                 }
