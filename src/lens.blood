@@ -1,0 +1,457 @@
+namespace strata.lens
+
+// Color lenses, building heights, Gouraud face shading and focus emphasis for the city view.
+//
+// Every helper here is allocation-free so `strata.render` can call it per building on every
+// frame. Colors are computed in encoded sRGB (`Rgb`, 0..255 per channel) and converted to the
+// linear `ui.Color` the GPU wants only at emission time (`Rgb.to_color`).
+
+/// Default Churn Fire decay constant, in commits: a file last touched this many commits ago
+/// has heat `exp(-1) ~= 0.37` (amber).
+pub const DEFAULT_HEAT_DECAY: f32 = 24.0
+
+/// Height of a live building with no content (empty file), in world units.
+pub const MIN_BUILDING_HEIGHT: f32 = 2.0
+
+/// World units of height added per natural-log unit of effective line count.
+pub const HEIGHT_PER_LOG_LINE: f32 = 6.0
+
+/// Bytes-per-line divisor used to size binary or zero-line files (matches `strata.layout`).
+priv const BYTES_PER_FALLBACK_LINE: f64 = 40.0
+
+/// Churn Fire palette stops, hottest first, as `0xRRGGBB` sRGB.
+priv const FIRE_MOLTEN: u32 = 0xFF3B1F
+priv const FIRE_ORANGE: u32 = 0xFF7A1A
+priv const FIRE_AMBER: u32 = 0xF2A93B
+priv const FIRE_EMBER: u32 = 0x6E4A3A
+priv const FIRE_SLATE: u32 = 0x3A414D
+priv const FIRE_OBSIDIAN: u32 = 0x262A33
+
+/// Heat thresholds where each Churn Fire palette stop is reached exactly.
+priv const HEAT_MOLTEN: f32 = 1.0
+priv const HEAT_ORANGE: f32 = 0.75
+priv const HEAT_AMBER: f32 = 0.45
+priv const HEAT_EMBER: f32 = 0.18
+priv const HEAT_SLATE: f32 = 0.05
+
+/// Dark-mode background the focus dimming fades toward.
+pub const BACKGROUND_RGB: u32 = 0x0D0F14
+
+/// Fraction of the way a dimmed building fades toward `BACKGROUND_RGB`.
+priv const DIM_MIX: f32 = 0.7
+/// Fraction of the way a hovered building brightens toward white.
+priv const HOVER_MIX: f32 = 0.2
+/// Fraction of the way a selected building brightens toward white.
+priv const SELECT_MIX: f32 = 0.35
+
+/// Face brightness multipliers (light from the upper left of the screen).
+priv const TOP_BACK_GAIN: f32 = 1.08
+priv const TOP_FRONT_GAIN: f32 = 0.94
+priv const LEFT_GAIN: f32 = 0.74
+priv const RIGHT_GAIN: f32 = 0.54
+/// Extra darkening at the base of vertical faces (ambient occlusion toward the ground).
+priv const BASE_GAIN: f32 = 0.72
+
+/// Which coloring the city view applies to buildings.
+@derive(Copy, Eq, Show)
+pub enum LensKind {
+    /// Exponential heat decay since each file was last touched (default).
+    ChurnFire
+    /// Color by file language, from the path's extension.
+    Language
+}
+
+/// Returns the default lens (`ChurnFire`).
+pub fn LensKind.default() -> LensKind {
+    .ChurnFire
+}
+
+/// What the user has focused; everything outside the focus is dimmed.
+@derive(Copy, Eq, Show)
+pub enum FocusState {
+    None
+    /// A district (`strata.layout.DistrictBox.id`) and all of its nested districts.
+    District(u32)
+    /// One building (`file_id`).
+    Building(u32)
+}
+
+/// How strongly one building or pad is drawn after focus, hover and selection are applied.
+@derive(Copy, Eq, Show)
+pub enum Emphasis {
+    Normal
+    /// Outside the active focus.
+    Dimmed
+    /// Under the pointer.
+    Hovered
+    /// Selected; wins over hover and dimming.
+    Selected
+}
+
+/// An encoded sRGB color with 8-bit channels.
+@derive(Copy, Eq, Show)
+pub struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+/// Unpacks a `0xRRGGBB` sRGB value.
+pub fn Rgb.hex(rgb: u32) -> Rgb {
+    Rgb {
+        r: ((rgb >> 16) & 255).to_u8(),
+        g: ((rgb >> 8) & 255).to_u8(),
+        b: (rgb & 255).to_u8(),
+    }
+}
+
+/// Packs back into `0xRRGGBB`.
+pub fn Rgb.to_hex(c: Rgb) -> u32 {
+    (c.r.to_u32() << 16) | (c.g.to_u32() << 8) | c.b.to_u32()
+}
+
+priv fn channel(x: f32) -> u8 {
+    let v = if std.f32.is_finite(x) { std.f32.clamp(std.f32.round(x), 0.0, 255.0) } else { 0.0 }
+    v.to_u8()
+}
+
+priv fn lerp_channel(a: u8, b: u8, t: f32) -> u8 {
+    let af = a.to_f32()
+    channel(af + (b.to_f32() - af) * t)
+}
+
+priv fn clamp01(t: f32) -> f32 {
+    if std.f32.is_finite(t) { std.f32.clamp(t, 0.0, 1.0) } else { 0.0 }
+}
+
+/// Interpolates from `a` (at `t = 0`) to `b` (at `t = 1`) per channel; `t` is clamped to `[0, 1]`.
+pub fn Rgb.mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let u = clamp01(t)
+    Rgb { r: lerp_channel(a.r, b.r, u), g: lerp_channel(a.g, b.g, u), b: lerp_channel(a.b, b.b, u) }
+}
+
+/// Multiplies every channel by `gain` (clamped to `[0, 255]`).
+pub fn Rgb.scale(c: Rgb, gain: f32) -> Rgb {
+    Rgb { r: channel(c.r.to_f32() * gain), g: channel(c.g.to_f32() * gain), b: channel(c.b.to_f32() * gain) }
+}
+
+/// Rec. 709 luma of the encoded channels, in `[0, 1]`.
+pub fn Rgb.luma(c: Rgb) -> f32 {
+    (0.2126 * c.r.to_f32() + 0.7152 * c.g.to_f32() + 0.0722 * c.b.to_f32()) / 255.0
+}
+
+/// Converts to the linear `ui.Color` consumed by `ui.engine.tri_inst`.
+pub fn Rgb.to_color(c: Rgb, alpha: f32) -> ui.Color {
+    ui.Color.srgb(c.r, c.g, c.b, alpha)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Churn Fire
+// ---------------------------------------------------------------------------------------------
+
+/// Commits elapsed between `last_touched_commit` and `commit_ix` (`0` if touched at or after it).
+pub fn commit_age(last_touched_commit: u64, commit_ix: u64) -> u64 {
+    if commit_ix > last_touched_commit { commit_ix - last_touched_commit } else { 0 }
+}
+
+/// Heat `exp(-age / decay)`: exactly `1.0` at `age == 0`, strictly decreasing toward `0.0`.
+///
+/// A non-positive or non-finite `decay` falls back to `DEFAULT_HEAT_DECAY`.
+pub fn heat(age: u64, decay: f32) -> f32 {
+    if age == 0 {
+        return 1.0
+    }
+    let d = if std.f32.is_finite(decay) && decay > 0.0 { decay.to_f64() } else { DEFAULT_HEAT_DECAY.to_f64() }
+    std.f64.exp(-(age.to_f64() / d)).to_f32()
+}
+
+/// Heat of a file last touched at `last_touched_commit`, seen from commit `commit_ix`.
+pub fn heat_at(last_touched_commit: u64, commit_ix: u64, decay: f32) -> f32 {
+    heat(commit_age(last_touched_commit, commit_ix), decay)
+}
+
+priv fn ramp(h: f32, lo_h: f32, hi_h: f32, lo: u32, hi: u32) -> Rgb {
+    Rgb.mix(Rgb.hex(lo), Rgb.hex(hi), (h - lo_h) / (hi_h - lo_h))
+}
+
+/// Churn Fire color for heat `h` in `[0, 1]`: molten red-orange at `1.0`, orange, amber,
+/// a dull ember, then cooled slate fading to obsidian at `0.0`.
+pub fn heat_rgb(h: f32) -> Rgb {
+    let x = clamp01(h)
+    if x >= HEAT_ORANGE {
+        ramp(x, HEAT_ORANGE, HEAT_MOLTEN, FIRE_ORANGE, FIRE_MOLTEN)
+    } else if x >= HEAT_AMBER {
+        ramp(x, HEAT_AMBER, HEAT_ORANGE, FIRE_AMBER, FIRE_ORANGE)
+    } else if x >= HEAT_EMBER {
+        ramp(x, HEAT_EMBER, HEAT_AMBER, FIRE_EMBER, FIRE_AMBER)
+    } else if x >= HEAT_SLATE {
+        ramp(x, HEAT_SLATE, HEAT_EMBER, FIRE_SLATE, FIRE_EMBER)
+    } else {
+        ramp(x, 0.0, HEAT_SLATE, FIRE_OBSIDIAN, FIRE_SLATE)
+    }
+}
+
+/// Churn Fire color of a file last touched at `last_touched_commit`, seen from `commit_ix`.
+pub fn churn_rgb(last_touched_commit: u64, commit_ix: u64, decay: f32) -> Rgb {
+    heat_rgb(heat_at(last_touched_commit, commit_ix, decay))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Language
+// ---------------------------------------------------------------------------------------------
+
+/// Fallback color for paths with no recognized language or file group.
+pub const UNKNOWN_LANG_RGB: u32 = 0x5B6474
+
+/// Coarse file category used by the Language lens.
+@derive(Copy, Eq)
+pub enum FileKind {
+    /// A language `syntax.lang_from_name` recognizes from the extension.
+    Code(syntax.Lang)
+    /// Prose and documentation (`md`, `txt`, `rst`, ...).
+    Docs
+    /// Images, fonts and other binary assets.
+    Asset
+    /// No extension, or one nothing above recognizes.
+    Unknown
+}
+
+/// The extension of `path`'s last segment (after its last `.`), as a view into `path`.
+///
+/// Returns `""` when the basename has no `.`, ends in `.`, or is a dotfile like `.gitignore`.
+pub fn extension(path: str) -> str from { path } {
+    let n = path.len()
+    let base_start: u64 = 0
+    let dot: Option<u64> = .None
+    loop (i: u64 = n) {
+        if i == 0 {
+            break
+        }
+        let c = path.byte(i - 1)
+        if c == '/' {
+            base_start = i
+            break
+        }
+        if c == '.' && dot.is_none() {
+            dot = .Some(i - 1)
+        }
+        continue(i - 1)
+    }
+    let .Some(d) = dot else { return path[n..n] }
+    if d == base_start || d + 1 >= n {
+        return path[n..n]
+    }
+    path[d + 1..n]
+}
+
+priv fn ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if ascii_lower(a.byte(i)) != ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_docs_ext(ext: str) -> bool {
+    eq_ci(ext, "md") || eq_ci(ext, "markdown") || eq_ci(ext, "txt") || eq_ci(ext, "rst")
+        || eq_ci(ext, "adoc") || eq_ci(ext, "org")
+}
+
+priv fn is_asset_ext(ext: str) -> bool {
+    eq_ci(ext, "png") || eq_ci(ext, "jpg") || eq_ci(ext, "jpeg") || eq_ci(ext, "gif")
+        || eq_ci(ext, "svg") || eq_ci(ext, "webp") || eq_ci(ext, "ico") || eq_ci(ext, "ttf")
+        || eq_ci(ext, "otf") || eq_ci(ext, "woff") || eq_ci(ext, "woff2") || eq_ci(ext, "pdf")
+}
+
+/// Classifies `path` by its extension (`syntax.lang_from_name`, then docs and asset groups).
+pub fn file_kind(path: str) -> FileKind {
+    let ext = extension(path)
+    if ext.is_empty() {
+        return .Unknown
+    }
+    let lang = syntax.lang_from_name(ext)
+    if lang != syntax.Lang.Plain {
+        return .Code(lang)
+    }
+    if is_docs_ext(ext) {
+        return .Docs
+    }
+    if is_asset_ext(ext) {
+        return .Asset
+    }
+    .Unknown
+}
+
+/// High-contrast dark-mode color for one `syntax.Lang` (`Plain` maps to `UNKNOWN_LANG_RGB`).
+pub fn lang_rgb(lang: syntax.Lang) -> Rgb {
+    let hex: u32 = match lang {
+        .Blood => 0xF43F5E
+        .Rust => 0xF97316
+        .WebScript => 0xFACC15
+        .Shell => 0x84CC16
+        .Config => 0x22C55E
+        .Json => 0x2DD4BF
+        .C => 0x38BDF8
+        .Python => 0x3B82F6
+        .Kotlin => 0x8B5CF6
+        .Swift => 0xE879F9
+        .Sql => 0xFDBA74
+        .Diff => 0xA3E635
+        .Generic => 0x94A3B8
+        .Plain => UNKNOWN_LANG_RGB
+    }
+    Rgb.hex(hex)
+}
+
+/// Language lens color for a `FileKind`.
+pub fn kind_rgb(kind: FileKind) -> Rgb {
+    match kind {
+        .Code(lang) => lang_rgb(lang)
+        .Docs => Rgb.hex(0xE2E8F0)
+        .Asset => Rgb.hex(0xB08968)
+        .Unknown => Rgb.hex(UNKNOWN_LANG_RGB)
+    }
+}
+
+/// Language lens color for `path`.
+pub fn language_rgb(path: str) -> Rgb {
+    kind_rgb(file_kind(path))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Height
+// ---------------------------------------------------------------------------------------------
+
+/// Log-scaled building height for a live file: `MIN_BUILDING_HEIGHT + HEIGHT_PER_LOG_LINE * ln(1 + loc)`.
+///
+/// `loc` is `lines`, or `bytes / 40` for binary and zero-line files. Always finite and at least
+/// `MIN_BUILDING_HEIGHT`, and non-decreasing in `lines` (strictly increasing while `lines > 0`).
+pub fn building_height(lines: u64, bytes: u64) -> f32 {
+    let loc: f64 = if lines > 0 {
+        lines.to_f64()
+    } else {
+        bytes.to_f64() / BYTES_PER_FALLBACK_LINE
+    }
+    let h = MIN_BUILDING_HEIGHT.to_f64() + HEIGHT_PER_LOG_LINE.to_f64() * std.f64.log1p(loc)
+    let out = h.to_f32()
+    if std.f32.is_finite(out) && out >= MIN_BUILDING_HEIGHT { out } else { MIN_BUILDING_HEIGHT }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shading and focus
+// ---------------------------------------------------------------------------------------------
+
+/// Per-vertex colors for the three visible faces of a building prism.
+///
+/// `top_back` sits at the far roof corner `(x, y)` and `top_front` at the near corner
+/// `(x + w, y + h)`; the two side corners get their mix. Side faces fade from `*_top` at the
+/// roof edge to the darker `*_base` at the ground.
+@derive(Copy, Eq, Show)
+pub struct FaceShades {
+    pub top_back: Rgb
+    pub top_side: Rgb
+    pub top_front: Rgb
+    pub left_top: Rgb
+    pub left_base: Rgb
+    pub right_top: Rgb
+    pub right_base: Rgb
+}
+
+/// Derives Gouraud face colors from one base color: the roof is brightest, the left (south-west)
+/// face mid, and the right (south-east) face darkest, each darkening toward the ground.
+pub fn shade_faces(base: Rgb) -> FaceShades {
+    let top_back = base.scale(TOP_BACK_GAIN)
+    let top_front = base.scale(TOP_FRONT_GAIN)
+    let left_top = base.scale(LEFT_GAIN)
+    let right_top = base.scale(RIGHT_GAIN)
+    FaceShades {
+        top_back,
+        top_side: Rgb.mix(top_back, top_front, 0.5),
+        top_front,
+        left_top,
+        left_base: left_top.scale(BASE_GAIN),
+        right_top,
+        right_base: right_top.scale(BASE_GAIN),
+    }
+}
+
+/// Picks a building's emphasis: selection beats hover, hover beats focus dimming.
+///
+/// `in_focused_district` says whether the building lies in the focused district or one of its
+/// descendants; it is ignored unless `focus` is `District`.
+pub fn building_emphasis(
+    focus: FocusState,
+    file_id: u32,
+    in_focused_district: bool,
+    hovered: Option<u32>,
+    selected: Option<u32>,
+) -> Emphasis {
+    if selected is .Some(s) {
+        if s == file_id {
+            return .Selected
+        }
+    }
+    if hovered is .Some(h) {
+        if h == file_id {
+            return .Hovered
+        }
+    }
+    let focused = match focus {
+        .None => true
+        .District(_) => in_focused_district
+        .Building(id) => id == file_id
+    }
+    if focused { .Normal } else { .Dimmed }
+}
+
+/// Applies `e` to `c`: dimmed colors fade toward `BACKGROUND_RGB`, hovered and selected ones
+/// brighten toward white.
+pub fn apply_emphasis(c: Rgb, e: Emphasis) -> Rgb {
+    match e {
+        .Normal => c
+        .Dimmed => Rgb.mix(c, Rgb.hex(BACKGROUND_RGB), DIM_MIX)
+        .Hovered => Rgb.mix(c, Rgb.hex(0xFFFFFF), HOVER_MIX)
+        .Selected => Rgb.mix(c, Rgb.hex(0xFFFFFF), SELECT_MIX)
+    }
+}
+
+/// Base color of a building under `lens` before shading and emphasis.
+pub fn lens_rgb(
+    lens: LensKind,
+    path: str,
+    last_touched_commit: u64,
+    commit_ix: u64,
+    decay: f32,
+) -> Rgb {
+    match lens {
+        .ChurnFire => churn_rgb(last_touched_commit, commit_ix, decay)
+        .Language => language_rgb(path)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ground
+// ---------------------------------------------------------------------------------------------
+
+/// Root (depth 0) district pad color: obsidian, so avenues between child districts read darker.
+priv const PAD_ROOT: u32 = 0x14171D
+/// Deepest pad tint; nested pads step from `PAD_ROOT` toward it.
+priv const PAD_DEEP: u32 = 0x343B48
+/// Fraction of the way each nesting level steps toward `PAD_DEEP`.
+priv const PAD_DEPTH_STEP: f32 = 0.2
+
+/// Ground pad color for a district at nesting `depth`: obsidian at the root, stepping toward
+/// slate with depth, with alternating tiers nudged apart so neighbors keep contrast.
+pub fn district_rgb(depth: u32) -> Rgb {
+    let t = std.f32.min(depth.to_f32() * PAD_DEPTH_STEP, 1.0)
+    let base = Rgb.mix(Rgb.hex(PAD_ROOT), Rgb.hex(PAD_DEEP), t)
+    if depth % 2 == 1 { base.scale(0.94) } else { base }
+}

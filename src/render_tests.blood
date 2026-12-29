@@ -1,0 +1,509 @@
+namespace strata.render
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------------------------
+
+priv const WORLD: f32 = 400.0
+priv const VIEW_W: f32 = 1600.0
+priv const VIEW_H: f32 = 1000.0
+
+priv fn fixture_paths() -> Vec<str> {
+    [
+        "README.md",
+        "package.blood",
+        "src/strata.blood",
+        "src/lens.blood",
+        "src/render.blood",
+        "src/layout/treemap.rs",
+        "src/layout/squarify.py",
+        "web/app/components/very_long_component_name.tsx",
+        "web/app/index.js",
+        "assets/logo.png",
+        "scripts/build.sh",
+        "Makefile",
+    ]
+}
+
+priv fn peaks_for(n: u64) -> Vec<strata.FilePeak> {
+    let out: Vec<strata.FilePeak> = []
+    for i in 0..n {
+        out.push(strata.FilePeak { lines: 10 + i * 37, bytes: 400 + i * 1500 })
+    }
+    out
+}
+
+priv fn entry(file_id: u32, lines: u64, last_touched_commit: u64) -> strata.FileEntry {
+    strata.FileEntry {
+        file_id,
+        lines,
+        bytes: lines * 30,
+        last_touched_commit,
+        last_author_id: 0,
+        churn_count: 1,
+    }
+}
+
+/// Every file live at commit 40, each last touched at a different commit.
+priv fn full_state(n: u64) -> strata.CommitState {
+    let entries: Vec<strata.FileEntry> = []
+    for i in 0..n {
+        entries.push(entry(i.to_u32(), 5 + i * 41, (i * 3) % 41))
+    }
+    strata.CommitState { commit_ix: 40, entries }
+}
+
+priv fn centered_params() -> SceneParams {
+    let cam = strata.iso.Camera.default()
+    cam.center_on(WORLD * 0.5, WORLD * 0.5)
+    SceneParams.new(cam, VIEW_W, VIEW_H)
+}
+
+priv fn fixture_layout(paths: [str]) -> strata.layout.CityLayout {
+    strata.layout.build_layout_from_files(paths, peaks_for(paths.len()), WORLD, WORLD)
+}
+
+/// `count` files spread over nested directories, each path longer than an inline `str`.
+priv fn many_paths(count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..count {
+        out.push("district_${i % 7}/neighborhood_${i % 3}/building_number_$i.blood")
+    }
+    out
+}
+
+priv fn non_empty_lots(layout: strata.layout.CityLayout) -> u64 {
+    let n: u64 = 0
+    for lot in layout.lots {
+        if lot.w > 0.0 && lot.h > 0.0 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn non_empty_districts(layout: strata.layout.CityLayout) -> u64 {
+    let n: u64 = 0
+    for i in 0..layout.districts.len() {
+        if layout.districts[i].w > 0.0 && layout.districts[i].h > 0.0 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn assert_counts_consistent(buf: SceneBuffers, stats: RenderStats) {
+    assert stats.visible_buildings == buf.prisms.len()
+    assert stats.district_pads == buf.districts.len()
+    assert stats.ao_shadows == stats.visible_buildings
+    assert stats.building_tris == 6 * stats.visible_buildings
+    assert stats.ground_tris == 2 * (stats.district_pads + stats.ao_shadows)
+    assert stats.total_tris == 6 * stats.visible_buildings + stats.ground_tris
+    assert stats.total_tris == buf.tris.len()
+}
+
+priv fn assert_back_to_front(prisms: [strata.iso.Prism]) {
+    for k in 1..prisms.len() {
+        let prev = prisms[k - 1]
+        let cur = prisms[k]
+        assert strata.iso.prism_depth_key(prev) <= strata.iso.prism_depth_key(cur)
+        assert !(strata.iso.compare_prism_depth(prev, cur) is .Greater)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn render_warm(
+    mut buf: SceneBuffers,
+    layout: strata.layout.CityLayout,
+    state: strata.CommitState,
+    paths: [str],
+    params: SceneParams,
+) -> RenderStats {
+    render_scene(mut buf, layout, state, paths, params)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mesh structure
+// ---------------------------------------------------------------------------------------------
+
+test "triangle counts are six per building plus two per pad and shadow" {
+    let paths = fixture_paths()
+    let layout = fixture_layout(paths)
+    let state = full_state(paths.len())
+    let buf = SceneBuffers.new()
+    let stats = render_scene(mut buf, layout, state, paths, centered_params())
+
+    assert_counts_consistent(buf, stats)
+    assert stats.visible_buildings == paths.len()
+    assert stats.visible_buildings == non_empty_lots(layout)
+    assert stats.district_pads == non_empty_districts(layout)
+    assert stats.district_pads >= 6
+}
+
+test "files missing from the commit state are not drawn" {
+    let paths = fixture_paths()
+    let layout = fixture_layout(paths)
+    let entries: Vec<strata.FileEntry> = [entry(1, 10, 3), entry(4, 200, 39), entry(9, 0, 12)]
+    let state = strata.CommitState { commit_ix: 40, entries }
+    let buf = SceneBuffers.new()
+    let stats = render_scene(mut buf, layout, state, paths, centered_params())
+
+    assert_counts_consistent(buf, stats)
+    assert stats.visible_buildings == 3
+    let ids: Vec<u32> = []
+    for p in buf.prisms {
+        ids.push(p.file_id)
+    }
+    ids.sort()
+    assert ids == [1, 4, 9]
+}
+
+test "emitted prisms are in back-to-front painter order" {
+    let paths = many_paths(300)
+    let layout = fixture_layout(paths)
+    let state = full_state(paths.len())
+    let buf = SceneBuffers.new()
+    let stats = render_scene(mut buf, layout, state, paths, centered_params())
+
+    assert stats.visible_buildings == 300
+    assert_back_to_front(buf.prisms)
+    for p in buf.prisms {
+        assert p.height >= strata.lens.MIN_BUILDING_HEIGHT
+        let lot = layout.lots[p.file_id.to_u64()]
+        assert p.x == lot.x && p.y == lot.y && p.w == lot.w && p.h == lot.h
+        assert p.district_id == lot.district_id
+    }
+}
+
+test "a replaced layout re-sorts the cached depth order" {
+    let paths = many_paths(120)
+    let state = full_state(paths.len())
+    let buf = SceneBuffers.new()
+    let first = fixture_layout(paths)
+    let _ = render_scene(mut buf, first, state, paths, centered_params())
+    assert_back_to_front(buf.prisms)
+
+    // Same file count, different world: every lot moves.
+    let wide = strata.layout.build_layout_from_files(paths, peaks_for(paths.len()), WORLD * 1.7, WORLD * 0.6)
+    let stats = render_scene(mut buf, wide, state, paths, centered_params())
+    assert stats.visible_buildings == 120
+    assert_back_to_front(buf.prisms)
+    for p in buf.prisms {
+        let lot = wide.lots[p.file_id.to_u64()]
+        assert p.x == lot.x && p.y == lot.y
+    }
+
+    buf.invalidate_order()
+    let again = render_scene(mut buf, wide, state, paths, centered_params())
+    assert again == stats
+    assert_back_to_front(buf.prisms)
+}
+
+test "off-screen and zero-zoom frames emit nothing" {
+    let paths = fixture_paths()
+    let layout = fixture_layout(paths)
+    let state = full_state(paths.len())
+    let buf = SceneBuffers.new()
+
+    let far = centered_params()
+    far.cam.pan_by_screen(100000.0, 0.0)
+    let stats = render_scene(mut buf, layout, state, paths, far)
+    assert stats.total_tris == 0 && buf.tris.is_empty() && buf.prisms.is_empty() && buf.districts.is_empty()
+
+    // Without culling the same frame still emits the whole city.
+    let uncull = SceneParams { cull: false, ..far }
+    let all = render_scene(mut buf, layout, state, paths, uncull)
+    assert all.visible_buildings == paths.len()
+    assert_counts_consistent(buf, all)
+
+    let zero = centered_params()
+    zero.cam.zoom = 0.0
+    let none = render_scene(mut buf, layout, state, paths, zero)
+    assert none.total_tris == 0 && buf.tris.is_empty()
+}
+
+test "rendered prisms and pads feed hit_test directly" {
+    let paths = fixture_paths()
+    let layout = fixture_layout(paths)
+    let state = full_state(paths.len())
+    let buf = SceneBuffers.new()
+    let params = centered_params()
+    let _ = render_scene(mut buf, layout, state, paths, params)
+
+    let front = buf.prisms[buf.prisms.len() - 1]
+    let roof = strata.iso.project(params.cam, VIEW_W, VIEW_H, front.x + front.w * 0.5, front.y + front.h * 0.5, front.height)
+    let hit = strata.iso.hit_test(params.cam, VIEW_W, VIEW_H, roof.x, roof.y, buf.prisms, buf.districts)
+    assert hit == .Some(.Building(front.file_id))
+
+    // The root pad's left corner is bare ground inside the root district only: every lot sits
+    // inside the root padding, so no building silhouette reaches that far left on screen.
+    let corner = strata.iso.project(params.cam, VIEW_W, VIEW_H, 0.5, WORLD - 0.5, 0.0)
+    let ground = strata.iso.hit_test(params.cam, VIEW_W, VIEW_H, corner.x, corner.y, buf.prisms, buf.districts)
+    assert ground == .Some(.District(0))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Churn Fire
+// ---------------------------------------------------------------------------------------------
+
+test "heat starts at one and strictly decreases with commit age" {
+    let decay = strata.lens.DEFAULT_HEAT_DECAY
+    assert strata.lens.heat(0, decay) == 1.0
+    let prev = strata.lens.heat(0, decay)
+    for age in 1..400 {
+        let h = strata.lens.heat(age, decay)
+        assert h < prev
+        assert h > 0.0 || age > 200
+        prev = h
+    }
+    assert std.f32.abs(strata.lens.heat(24, 24.0) - std.f32.exp(-1.0)) < 0.0001
+    assert strata.lens.heat(1000000, decay) < 0.0001
+    // Invalid decay constants fall back to the default.
+    assert strata.lens.heat(10, 0.0) == strata.lens.heat(10, decay)
+    assert strata.lens.heat(10, -5.0) == strata.lens.heat(10, decay)
+}
+
+test "commit age saturates for files touched at or after the current commit" {
+    assert strata.lens.commit_age(5, 12) == 7
+    assert strata.lens.commit_age(12, 12) == 0
+    assert strata.lens.commit_age(20, 12) == 0
+    assert strata.lens.heat_at(20, 12, 8.0) == 1.0
+}
+
+test "churn fire cools from molten red through amber to slate" {
+    let decay: f32 = 24.0
+    let hot = strata.lens.churn_rgb(50, 50, decay)
+    assert hot == strata.lens.Rgb.hex(0xFF3B1F)
+    assert hot.r == 255 && hot.r > hot.g && hot.g > hot.b
+
+    // heat ~0.45 (age ~19 at decay 24) is amber: bright red and green, little blue.
+    let amber = strata.lens.churn_rgb(31, 50, decay)
+    assert amber.r > 200 && amber.g > 140 && amber.b < 90
+    assert amber.r > amber.g && amber.g > amber.b
+
+    // Long-cold files are dark, low-saturation slate with blue at least matching red.
+    let cold = strata.lens.churn_rgb(0, 200, decay)
+    assert cold.luma() < 0.2
+    assert cold.b >= cold.r
+    assert cold.r.to_u32() + 40 > cold.b.to_u32()
+
+    // The red channel never rises as a file cools.
+    let prev_r: u8 = 255
+    for age in 0..300 {
+        let c = strata.lens.heat_rgb(strata.lens.heat(age, decay))
+        assert c.r <= prev_r
+        prev_r = c.r
+    }
+    assert strata.lens.heat_rgb(0.0) == strata.lens.Rgb.hex(0x262A33)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Language lens
+// ---------------------------------------------------------------------------------------------
+
+test "extension takes the last basename dot and ignores dotfiles" {
+    assert strata.lens.extension("src/lens.blood") == "blood"
+    assert strata.lens.extension("archive.tar.gz") == "gz"
+    assert strata.lens.extension("Makefile") == ""
+    assert strata.lens.extension(".gitignore") == ""
+    assert strata.lens.extension("dir.v2/README") == ""
+    assert strata.lens.extension("trailing.") == ""
+    assert strata.lens.extension("") == ""
+}
+
+test "language lens classifies paths by extension" {
+    assert strata.lens.file_kind("src/lens.blood") == .Code(.Blood)
+    assert strata.lens.file_kind("src/lib.rs") == .Code(.Rust)
+    assert strata.lens.file_kind("tools/gen.PY") == .Code(.Python)
+    assert strata.lens.file_kind("web/app.tsx") == .Code(.WebScript)
+    assert strata.lens.file_kind("include/x.hpp") == .Code(.C)
+    assert strata.lens.file_kind("ci.yml") == .Code(.Config)
+    assert strata.lens.file_kind("README.md") == .Docs
+    assert strata.lens.file_kind("assets/Logo.PNG") == .Asset
+    assert strata.lens.file_kind("Makefile") == .Unknown
+    assert strata.lens.file_kind("data.xyz") == .Unknown
+
+    assert strata.lens.language_rgb("a/b.blood") == strata.lens.lang_rgb(.Blood)
+    assert strata.lens.language_rgb("Makefile") == strata.lens.Rgb.hex(strata.lens.UNKNOWN_LANG_RGB)
+    assert strata.lens.lang_rgb(.Plain) == strata.lens.Rgb.hex(strata.lens.UNKNOWN_LANG_RGB)
+}
+
+test "language palette is distinct and readable on the dark background" {
+    let langs: Vec<syntax.Lang> = [.Blood, .Rust, .Swift, .Kotlin, .WebScript, .Python, .Shell, .Json, .C, .Sql, .Config, .Diff, .Generic]
+    let colors: Vec<u32> = []
+    for lang in langs {
+        colors.push(strata.lens.lang_rgb(lang).to_hex())
+    }
+    colors.push(strata.lens.kind_rgb(.Docs).to_hex())
+    colors.push(strata.lens.kind_rgb(.Asset).to_hex())
+    colors.push(strata.lens.UNKNOWN_LANG_RGB)
+    let bg = strata.lens.Rgb.hex(strata.lens.BACKGROUND_RGB).luma()
+    for i in 0..colors.len() {
+        assert strata.lens.Rgb.hex(colors[i]).luma() > bg + 0.25
+        for j in (i + 1)..colors.len() {
+            assert colors[i] != colors[j]
+        }
+    }
+}
+
+test "lens_rgb switches between churn fire and language" {
+    let fire = strata.lens.lens_rgb(.ChurnFire, "src/x.rs", 10, 10, 24.0)
+    assert fire == strata.lens.heat_rgb(1.0)
+    let lang = strata.lens.lens_rgb(.Language, "src/x.rs", 10, 10, 24.0)
+    assert lang == strata.lens.lang_rgb(.Rust)
+    assert strata.lens.LensKind.default() == .ChurnFire
+}
+
+// ---------------------------------------------------------------------------------------------
+// Height
+// ---------------------------------------------------------------------------------------------
+
+test "building height is positive and grows logarithmically with LOC" {
+    assert strata.lens.building_height(0, 0) == strata.lens.MIN_BUILDING_HEIGHT
+    assert strata.lens.building_height(0, 0) > 0.0
+    let prev = strata.lens.building_height(0, 0)
+    for lines in [1u64, 2, 5, 10, 50, 100, 1000, 10000, 100000, 1000000] {
+        let h = strata.lens.building_height(lines, 0)
+        assert h > prev
+        prev = h
+    }
+    // Equal ratios of LOC add (nearly) equal height.
+    let d1 = strata.lens.building_height(1000, 0) - strata.lens.building_height(100, 0)
+    let d2 = strata.lens.building_height(10000, 0) - strata.lens.building_height(1000, 0)
+    assert std.f32.abs(d1 - d2) < 0.05
+    // Ten times the code is far less than ten times the height.
+    assert strata.lens.building_height(10000, 0) < 3.0 * strata.lens.building_height(1000, 0)
+    assert std.f32.is_finite(strata.lens.building_height(std.u64.MAX, std.u64.MAX))
+}
+
+test "binary and zero-line files fall back to byte size" {
+    assert strata.lens.building_height(0, 4000) == strata.lens.building_height(100, 0)
+    assert strata.lens.building_height(0, 4000) > strata.lens.building_height(0, 0)
+    // Lines win over bytes when both are present.
+    assert strata.lens.building_height(10, 1000000) == strata.lens.building_height(10, 0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shading and focus
+// ---------------------------------------------------------------------------------------------
+
+test "face shades light the roof most and the right wall least" {
+    let base = strata.lens.Rgb.hex(0xC08040)
+    let s = strata.lens.shade_faces(base)
+    assert s.top_back.luma() > s.top_front.luma()
+    assert s.top_front.luma() > s.left_top.luma()
+    assert s.left_top.luma() > s.right_top.luma()
+    assert s.left_top.luma() > s.left_base.luma()
+    assert s.right_top.luma() > s.right_base.luma()
+    assert s.top_side.luma() < s.top_back.luma() && s.top_side.luma() > s.top_front.luma()
+}
+
+test "focus dims outsiders while selection and hover win" {
+    let none = strata.lens.FocusState.None
+    assert strata.lens.building_emphasis(none, 3, false, .None, .None) == .Normal
+    assert strata.lens.building_emphasis(.Building(3), 3, false, .None, .None) == .Normal
+    assert strata.lens.building_emphasis(.Building(3), 4, false, .None, .None) == .Dimmed
+    assert strata.lens.building_emphasis(.District(2), 4, true, .None, .None) == .Normal
+    assert strata.lens.building_emphasis(.District(2), 4, false, .None, .None) == .Dimmed
+    assert strata.lens.building_emphasis(.District(2), 4, false, .Some(4), .None) == .Hovered
+    assert strata.lens.building_emphasis(.District(2), 4, false, .Some(4), .Some(4)) == .Selected
+    assert strata.lens.building_emphasis(none, 4, false, .Some(5), .Some(6)) == .Normal
+
+    let c = strata.lens.Rgb.hex(0xF97316)
+    let dim = strata.lens.apply_emphasis(c, .Dimmed)
+    let hover = strata.lens.apply_emphasis(c, .Hovered)
+    let sel = strata.lens.apply_emphasis(c, .Selected)
+    assert strata.lens.apply_emphasis(c, .Normal) == c
+    assert dim.luma() < 0.5 * c.luma()
+    assert hover.luma() > c.luma()
+    assert sel.luma() > hover.luma()
+}
+
+test "district focus covers nested districts only" {
+    let paths = fixture_paths()
+    let layout = fixture_layout(paths)
+    let src = layout.lots[2].district_id
+    let nested = layout.lots[5].district_id
+    let web = layout.lots[8].district_id
+    assert src != 0 && nested != src
+    assert district_within(layout, src, src)
+    assert district_within(layout, nested, src)
+    assert !district_within(layout, src, nested)
+    assert !district_within(layout, web, src)
+    assert district_within(layout, web, 0)
+    assert !district_within(layout, 9999, 0)
+}
+
+test "focus and lens changes keep geometry and counts" {
+    let paths = fixture_paths()
+    let layout = fixture_layout(paths)
+    let state = full_state(paths.len())
+    let buf = SceneBuffers.new()
+    let base = render_scene(mut buf, layout, state, paths, centered_params())
+    let base_prisms = buf.prisms.clone()
+
+    let src = layout.lots[2].district_id
+    let variants = [
+        SceneParams { focus: .District(src), ..centered_params() },
+        SceneParams { focus: .Building(4), hovered: .Some(1), selected: .Some(4), ..centered_params() },
+        SceneParams { lens: .Language, ..centered_params() },
+    ]
+    for p in variants {
+        let stats = render_scene(mut buf, layout, state, paths, p)
+        assert stats == base
+        assert_counts_consistent(buf, stats)
+        assert buf.prisms.len() == base_prisms.len()
+        for k in 0..buf.prisms.len() {
+            assert buf.prisms[k].file_id == base_prisms[k].file_id
+            assert buf.prisms[k].height == base_prisms[k].height
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Buffer reuse
+// ---------------------------------------------------------------------------------------------
+
+test "warm render_scene frames allocate nothing" {
+    let paths = many_paths(400)
+    let layout = fixture_layout(paths)
+    let state = full_state(paths.len())
+    let buf = SceneBuffers.with_capacity(paths.len(), layout.districts.len())
+    let params = centered_params()
+    let first = render_scene(mut buf, layout, state, paths, params)
+    assert first.visible_buildings == 400
+
+    let fewer = strata.CommitState { commit_ix: 80, entries: [entry(3, 90, 70), entry(17, 3, 2), entry(250, 0, 79)] }
+    let src = layout.lots[5].district_id
+    let frames = [
+        params,
+        SceneParams { lens: .Language, ..params },
+        SceneParams { focus: .District(src), hovered: .Some(7), ..params },
+        SceneParams { focus: .Building(9), selected: .Some(9), heat_decay: 4.0, height_scale: 2.0, ..params },
+    ]
+    for p in frames {
+        let stats = render_warm(mut buf, layout, state, paths, p)
+        assert stats == first
+        let small = render_warm(mut buf, layout, fewer, paths, p)
+        assert small.visible_buildings == 3
+        assert_counts_consistent(buf, small)
+    }
+    let panned = params
+    panned.cam.pan_by_screen(-300.0, 120.0)
+    let moved = render_warm(mut buf, layout, state, paths, panned)
+    assert_counts_consistent(buf, moved)
+    assert_back_to_front(buf.prisms)
+}
+
+test "SceneBuffers.clear empties outputs and keeps capacity for reuse" {
+    let paths = fixture_paths()
+    let layout = fixture_layout(paths)
+    let state = full_state(paths.len())
+    let buf = SceneBuffers.new()
+    let stats = render_scene(mut buf, layout, state, paths, centered_params())
+    assert stats.total_tris > 0
+    buf.clear()
+    assert buf.tris.is_empty() && buf.prisms.is_empty() && buf.districts.is_empty()
+    let again = render_warm(mut buf, layout, state, paths, centered_params())
+    assert again == stats
+}
