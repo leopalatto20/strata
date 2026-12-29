@@ -63,6 +63,25 @@ Lock {
       path: "pkg/gpu"
     }
     LockedDep {
+      name: "graph"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:49aa5e2d4081ba4946eca9bfcfef277e06add2889f23ba2ca19c2af9e5c43693"
+      path: "pkg/graph"
+    }
+    LockedDep {
+      name: "kmeans"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:93d85f9a274aee5e940a50e5eb3420a0f2e72deb92ef43773d7067346339bd73"
+      path: "pkg/kmeans"
+      caps: [.Scheduler]
+    }
+    LockedDep {
       name: "motion"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"

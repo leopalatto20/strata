@@ -175,6 +175,22 @@ pub fn render_scene(
     paths: [str],
     params: SceneParams,
 ) -> RenderStats {
+    render_scene_with(mut buf, layout, state, paths, [], [], params)
+}
+
+/// Renders one frame into `buf`, supplying optional per-file `authors` stats (indexed by `file_id`)
+/// and `clusters` assignments (indexed by `file_id`) for the `Authors` and `Clusters` lenses.
+///
+/// Allocation-free once `buf` has warmed up.
+pub fn render_scene_with(
+    mut buf: SceneBuffers,
+    layout: strata.layout.CityLayout,
+    state: strata.CommitState,
+    paths: [str],
+    authors: [strata.cluster.FileAuthorStats],
+    clusters: [u32],
+    params: SceneParams,
+) -> RenderStats {
     buf.clear()
     let stats = RenderStats {
         visible_buildings: 0,
@@ -198,10 +214,35 @@ pub fn render_scene(
         let prism = buf.prisms[k]
         let entry = state.entries[buf.entry_ix[k]]
         let fid = prism.file_id.to_u64()
-        let base = if fid < paths.len() {
-            strata.lens.lens_rgb(params.lens, paths[fid], entry.last_touched_commit, state.commit_ix, params.heat_decay)
+        let primary_author = if fid < authors.len() {
+            authors[fid].primary_author_id
         } else {
-            strata.lens.lens_rgb(params.lens, "", entry.last_touched_commit, state.commit_ix, params.heat_decay)
+            entry.last_author_id
+        }
+        let contention = if fid < authors.len() { authors[fid].contention } else { 0.0 }
+        let cluster_id = if fid < clusters.len() { clusters[fid] } else { strata.cluster.NO_CLUSTER }
+        let base = if fid < paths.len() {
+            strata.lens.lens_rgb_for(
+                params.lens,
+                paths[fid],
+                entry.last_touched_commit,
+                state.commit_ix,
+                params.heat_decay,
+                primary_author,
+                contention,
+                cluster_id,
+            )
+        } else {
+            strata.lens.lens_rgb_for(
+                params.lens,
+                "",
+                entry.last_touched_commit,
+                state.commit_ix,
+                params.heat_decay,
+                primary_author,
+                contention,
+                cluster_id,
+            )
         }
         let in_district = if params.focus is .District(d) {
             district_within(layout, prism.district_id, d)
@@ -209,7 +250,12 @@ pub fn render_scene(
             false
         }
         let emphasis = strata.lens.building_emphasis(params.focus, prism.file_id, in_district, params.hovered, params.selected)
-        let shades = strata.lens.shade_faces(strata.lens.apply_emphasis(base, emphasis))
+        let raw_shades = strata.lens.shade_faces(strata.lens.apply_emphasis(base, emphasis))
+        let shades = if params.lens == .Authors && emphasis != .Dimmed {
+            strata.lens.apply_contention_glow(raw_shades, contention)
+        } else {
+            raw_shades
+        }
         emit_prism(mut buf.tris, params, prism, shades)
     }
 
@@ -240,6 +286,24 @@ pub fn render_scene_animated(
     complexity_factors: [f32],
     anim: BuildingAnimator,
 ) -> RenderStats {
+    render_scene_animated_with(mut buf, layout, state, paths, [], [], params, complexity_factors, anim)
+}
+
+/// Renders one frame combining `Authors`/`Clusters` lens data (`authors`, `clusters`) with
+/// complexity-scaled spring heights, deletion collapse, and refactor burst highlights.
+///
+/// Steady-state frames on warm `SceneBuffers` perform zero heap allocations.
+pub fn render_scene_animated_with(
+    mut buf: SceneBuffers,
+    layout: strata.layout.CityLayout,
+    state: strata.CommitState,
+    paths: [str],
+    authors: [strata.cluster.FileAuthorStats],
+    clusters: [u32],
+    params: SceneParams,
+    complexity_factors: [f32],
+    anim: BuildingAnimator,
+) -> RenderStats {
     buf.clear()
     let stats = RenderStats {
         visible_buildings: 0,
@@ -263,12 +327,37 @@ pub fn render_scene_animated(
         let prism = buf.prisms[k]
         let fid = prism.file_id.to_u64()
         let eix = buf.entry_ix[k]
+        let contention: f32 = if fid < authors.len() { authors[fid].contention } else { 0.0 }
         let base = if eix != ENTRY_ABSENT {
             let entry = state.entries[eix]
-            if fid < paths.len() {
-                strata.lens.lens_rgb(params.lens, paths[fid], entry.last_touched_commit, state.commit_ix, params.heat_decay)
+            let primary_author = if fid < authors.len() {
+                authors[fid].primary_author_id
             } else {
-                strata.lens.lens_rgb(params.lens, "", entry.last_touched_commit, state.commit_ix, params.heat_decay)
+                entry.last_author_id
+            }
+            let cluster_id = if fid < clusters.len() { clusters[fid] } else { strata.cluster.NO_CLUSTER }
+            if fid < paths.len() {
+                strata.lens.lens_rgb_for(
+                    params.lens,
+                    paths[fid],
+                    entry.last_touched_commit,
+                    state.commit_ix,
+                    params.heat_decay,
+                    primary_author,
+                    contention,
+                    cluster_id,
+                )
+            } else {
+                strata.lens.lens_rgb_for(
+                    params.lens,
+                    "",
+                    entry.last_touched_commit,
+                    state.commit_ix,
+                    params.heat_decay,
+                    primary_author,
+                    contention,
+                    cluster_id,
+                )
             }
         } else if fid < anim.slots.len() {
             // Deleted building collapsing into the ground: keep its last tone, gently dimmed.
@@ -288,7 +377,12 @@ pub fn render_scene_animated(
             false
         }
         let emphasis = strata.lens.building_emphasis(params.focus, prism.file_id, in_district, params.hovered, params.selected)
-        let shades = strata.lens.shade_faces(strata.lens.apply_emphasis(lit, emphasis))
+        let raw_shades = strata.lens.shade_faces(strata.lens.apply_emphasis(lit, emphasis))
+        let shades = if eix != ENTRY_ABSENT && params.lens == .Authors && emphasis != .Dimmed {
+            strata.lens.apply_contention_glow(raw_shades, contention)
+        } else {
+            raw_shades
+        }
         emit_prism(mut buf.tris, params, prism, shades)
     }
 

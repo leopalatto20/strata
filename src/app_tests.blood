@@ -284,7 +284,7 @@ test "lens switching flips between churn fire and language and re-renders" {
         let _ = send(mut m, Msg.SetLens(0))
         assert m.lens == strata.lens.LensKind.ChurnFire
         assert lens_index(m.lens) == 0 && lens_from_index(1) == strata.lens.LensKind.Language
-        assert LENS_LABELS.len() == 2
+        assert LENS_LABELS.len() == 4
     }
 }
 
@@ -440,4 +440,54 @@ test "repository names and world sizes" {
     assert world_size(std.u64.MAX) == 6000.0
     let (vw, vh) = viewport_for(1000.0, 600.0)
     assert vw == 1000.0 && vh == 600.0 - TOP_BAR_H - strata.scrubber.BAR_H
+}
+
+test "sky arcs toggle renders overlay without blocking viewport hit-testing or jump palette" {
+    provide { std.sys.SystemFs } {
+        let m = fixture()?
+        assert !m.show_arcs
+        assert m.coupling.edge_count() > 0
+
+        let w = ui.Scene.open<Msg>(256, WINDOW_W, WINDOW_H)
+        w.prefer(.Instant)
+        let fake_off = ui.FakeShell {}
+        let _ = w.step_with(m, mut fake_off, ui.OutlineText {}, view)
+
+        // Toggle persistent sky arcs on: extra canvas strokes are emitted.
+        let _ = send(mut m, Msg.ToggleArcs)
+        assert m.show_arcs
+        let arcs = m.active_arcs(m.cam, m.viewport_w, m.viewport_h)
+        assert !arcs.is_empty()
+
+        let w_on = ui.Scene.open<Msg>(256, WINDOW_W, WINDOW_H)
+        w_on.prefer(.Instant)
+        let fake_on = ui.FakeShell {}
+        let _ = w_on.step_with(m, mut fake_on, ui.OutlineText {}, view)
+        assert fake_on.strokes >= fake_off.strokes + arcs.len() * strata.coupling.STROKES_PER_ARC
+
+        // Pointer move & click through the scene still reach the viewport and open the inspector.
+        let p = roof_center(m, 0)
+        let expected = m.hit(p.x, p.y)
+        assert expected is .Some(.Building(_))
+        w_on.input_with(mut m, ui.Input.Move { x: p.x, y: p.y + TOP_BAR_H }, view, scene_on)
+        assert m.hover == expected
+        w_on.input_with(mut m, ui.Input.Down { x: p.x, y: p.y + TOP_BAR_H }, view, scene_on)
+        w_on.input_with(mut m, ui.Input.Up { x: p.x, y: p.y + TOP_BAR_H }, view, scene_on)
+        let .Some(.Building(f)) = expected else { assert false; return }
+        assert m.focus == strata.lens.FocusState.Building(f)
+        assert m.inspector.is_open()
+
+        // Cmd+K jump palette still opens and renders cleanly while arcs are toggled on.
+        let _ = send(mut m, Msg.Jump(.Toggle))
+        assert m.jump.open
+        let w_jump = ui.Scene.open<Msg>(256, WINDOW_W, WINDOW_H)
+        w_jump.prefer(.Instant)
+        let fake_jump = ui.FakeShell {}
+        let _ = w_jump.step_with(m, mut fake_jump, ui.OutlineText {}, view)
+        assert fake_jump.presented > 0
+
+        // Toggle arcs back off.
+        let _ = send(mut m, Msg.ToggleArcs)
+        assert !m.show_arcs
+    }
 }

@@ -1,0 +1,451 @@
+namespace strata.cluster
+
+// Per-file author ownership/contention statistics and deterministic k-means feature clustering.
+//
+// `AuthorStats.compute` walks `Timeline.deltas[0..=commit_ix]` (carrying history across renames)
+// to compute each file's primary author, distinct author count, normalized Shannon entropy,
+// recent author switches, and combined contention score in `[0.0, 1.0]`.
+//
+// `ClusterMap.build` extracts a 4-dimensional normalized feature vector
+// `[churn, loc, coupling_degree, author_count]` per live file at `CommitState`, consuming
+// `strata.coupling.CouplingGraph` and `AuthorStats`, and runs `kmeans.fit_f32` under
+// `std.tasks.Tasks` with a fixed seed for deterministic cluster assignments.
+
+/// Number of features per file in the k-means feature matrix:
+/// `[churn, loc, coupling_degree, author_count]`.
+pub const FEATURE_DIMS: u64 = 4
+
+/// Default number of k-means clusters (clamped to the number of live files).
+pub const DEFAULT_CLUSTER_K: u64 = 6
+
+/// Fixed RNG seed for deterministic k-means++ initialization and clustering.
+pub const DEFAULT_CLUSTER_SEED: u64 = 0x57A7A0084
+
+/// Default maximum Lloyd iterations for `kmeans.fit_f32`.
+pub const DEFAULT_MAX_ITER: u64 = 64
+
+/// Sentinel cluster id for files that are not live at the clustered commit.
+pub const NO_CLUSTER: u32 = std.u32.MAX
+
+/// Number of most recent touches inspected when counting recent author switches.
+pub const RECENT_SWITCH_WINDOW: u64 = 8
+
+/// Bytes-per-line fallback for binary or zero-line files (matches `strata.lens` / `strata.layout`).
+priv const BYTES_PER_FALLBACK_LINE: f64 = 40.0
+
+/// Weight of normalized multi-author entropy in the combined contention score.
+priv const CONTENTION_ENTROPY_WEIGHT: f32 = 0.55
+
+/// Weight of recent author-switch rate in the combined contention score.
+priv const CONTENTION_SWITCH_WEIGHT: f32 = 0.45
+
+// ---------------------------------------------------------------------------------------------
+// Author stats & contention
+// ---------------------------------------------------------------------------------------------
+
+/// Ownership and contention metrics for one file up to a commit.
+@derive(Copy, Show)
+pub struct FileAuthorStats {
+    /// Author id with the most touches on this file (ties broken by lowest `author_id`).
+    pub primary_author_id: u32
+    /// Total touches (`Add`, `Modify`, `Rename`) up to `commit_ix`.
+    pub total_touches: u64
+    /// Number of distinct authors who touched this file up to `commit_ix`.
+    pub distinct_authors: u64
+    /// Author switches among the last `RECENT_SWITCH_WINDOW` touches.
+    pub recent_switches: u64
+    /// Normalized Shannon entropy of the author touch distribution in `[0.0, 1.0]`.
+    pub entropy: f32
+    /// Combined contention score in `[0.0, 1.0]` (entropy + recent author switches).
+    pub contention: f32
+}
+
+/// Empty author stats for a file with no recorded touches.
+pub fn FileAuthorStats.empty() -> FileAuthorStats {
+    FileAuthorStats {
+        primary_author_id: 0,
+        total_touches: 0,
+        distinct_authors: 0,
+        recent_switches: 0,
+        entropy: 0.0,
+        contention: 0.0,
+    }
+}
+
+/// Per-file author statistics across all files in a repository up to `commit_ix`.
+pub struct AuthorStats {
+    pub commit_ix: u64
+    /// Indexed by `file_id` (`0..file_count`).
+    pub files: Vec<FileAuthorStats>
+}
+
+/// Mutable accumulator for one file while walking commit deltas.
+priv struct FileAuthorAcc {
+    priv counts: Map<u32, u64>
+    priv recent: Vec<u32>
+    priv total_touches: u64
+}
+
+priv fn FileAuthorAcc.new() -> FileAuthorAcc {
+    FileAuthorAcc { counts: Map.new(), recent: [], total_touches: 0 }
+}
+
+priv fn FileAuthorAcc.record(mut acc: FileAuthorAcc, author_id: u32) {
+    let prev = acc.counts.lookup(author_id) ?? 0u64
+    acc.counts.insert(author_id, prev + 1)
+    acc.total_touches += 1
+    acc.recent.push(author_id)
+}
+
+/// Computes normalized entropy, recent switches, primary author, and contention from `acc`.
+priv fn finalize_author_stats(acc: FileAuthorAcc) -> FileAuthorStats {
+    if acc.total_touches == 0 || acc.counts.len() == 0 {
+        return FileAuthorStats.empty()
+    }
+    let keys = acc.counts.keys_view()
+    let distinct = keys.len()
+    let primary: u32 = 0
+    let best_count: u64 = 0
+    let have_primary = false
+    let total_f = acc.total_touches.to_f64()
+    let raw_entropy: f64 = 0.0
+
+    for author_id in keys {
+        let c = acc.counts.lookup(author_id) ?? 0u64
+        if c == 0 {
+            continue
+        }
+        if !have_primary || c > best_count || (c == best_count && author_id < primary) {
+            primary = author_id
+            best_count = c
+            have_primary = true
+        }
+        let p = c.to_f64() / total_f
+        raw_entropy -= p * std.f64.ln(p)
+    }
+
+    let entropy: f32 = if distinct <= 1 {
+        0.0
+    } else {
+        let denom = std.f64.ln(distinct.to_f64())
+        if denom > 0.0 {
+            std.f32.clamp((raw_entropy / denom).to_f32(), 0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    let n_recent = acc.recent.len()
+    let win_start = if n_recent > RECENT_SWITCH_WINDOW { n_recent - RECENT_SWITCH_WINDOW } else { 0 }
+    let win_len = n_recent - win_start
+    let switches: u64 = 0
+    if win_len >= 2 {
+        for i in (win_start + 1)..n_recent {
+            if acc.recent[i] != acc.recent[i - 1] {
+                switches += 1
+            }
+        }
+    }
+    let switch_rate: f32 = if win_len >= 2 {
+        std.f32.clamp(switches.to_f32() / (win_len - 1).to_f32(), 0.0, 1.0)
+    } else {
+        0.0
+    }
+
+    let contention: f32 = if distinct <= 1 {
+        0.0
+    } else {
+        std.f32.clamp(
+            CONTENTION_ENTROPY_WEIGHT * entropy + CONTENTION_SWITCH_WEIGHT * switch_rate,
+            0.0,
+            1.0,
+        )
+    }
+
+    FileAuthorStats {
+        primary_author_id: primary,
+        total_touches: acc.total_touches,
+        distinct_authors: distinct,
+        recent_switches: switches,
+        entropy,
+        contention,
+    }
+}
+
+/// Computes per-file author statistics from `timeline` up through `commit_ix` (inclusive).
+pub fn AuthorStats.compute(timeline: strata.Timeline, commit_ix: u64) -> AuthorStats {
+    AuthorStats.from_deltas(timeline.file_count(), timeline.deltas, commit_ix)
+}
+
+/// Computes per-file author statistics directly from `file_count` and `deltas` up through `commit_ix`.
+pub fn AuthorStats.from_deltas(
+    file_count: u64, deltas: [strata.CommitDelta], commit_ix: u64,
+) -> AuthorStats {
+    let accs: Vec<FileAuthorAcc> = Vec.with_capacity(file_count)
+    for _ in 0..file_count {
+        accs.push(FileAuthorAcc.new())
+    }
+    let limit = if deltas.is_empty() {
+        0
+    } else {
+        std.num.min(commit_ix + 1, deltas.len())
+    }
+    for i in 0..limit {
+        let delta = deltas[i]
+        let author = delta.author_id
+        for ch in delta.changes {
+            let fid = ch.file_id.to_u64()
+            if fid >= file_count {
+                continue
+            }
+            match ch.kind {
+                .Add | .Modify => {
+                    accs[fid].record(author)
+                }
+                .Rename => {
+                    let old_fid = ch.old_file_id.to_u64()
+                    if old_fid < file_count && old_fid != fid {
+                        let carried = std.mem.replace(mut accs[old_fid], FileAuthorAcc.new())
+                        accs[fid] = move carried
+                    }
+                    accs[fid].record(author)
+                }
+                .Delete => {
+                    accs[fid] = FileAuthorAcc.new()
+                }
+            }
+        }
+    }
+    let files: Vec<FileAuthorStats> = Vec.with_capacity(file_count)
+    for acc in accs {
+        files.push(finalize_author_stats(acc))
+    }
+    AuthorStats { commit_ix, files }
+}
+
+/// Returns the author stats for `file_id` (or `FileAuthorStats.empty()` if out of range).
+pub fn AuthorStats.for_file(s: AuthorStats, file_id: u32) -> FileAuthorStats {
+    let ix = file_id.to_u64()
+    if ix < s.files.len() { s.files[ix] } else { FileAuthorStats.empty() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Feature extraction & k-means clustering
+// ---------------------------------------------------------------------------------------------
+
+/// Configuration for `ClusterMap` k-means clustering.
+@derive(Copy, Eq, Show)
+pub struct ClusterConfig {
+    /// Target number of clusters (clamped to `[1, live_files]`).
+    pub k: u64 = DEFAULT_CLUSTER_K
+    /// Fixed RNG seed for deterministic k-means++ initialization.
+    pub seed: u64 = DEFAULT_CLUSTER_SEED
+    /// Maximum Lloyd iterations.
+    pub max_iter: u64 = DEFAULT_MAX_ITER
+}
+
+/// Default clustering configuration (`k = 6`, deterministic seed).
+pub fn ClusterConfig.default() -> ClusterConfig {
+    ClusterConfig {}
+}
+
+/// Deterministic k-means cluster assignments for one commit's live files.
+pub struct ClusterMap {
+    pub commit_ix: u64
+    /// Actual number of clusters used (`0` when no files are live).
+    pub k: u64
+    /// Cluster id per `file_id` (`0..file_count`), or `NO_CLUSTER` if the file is not live.
+    pub assignments: Vec<u32>
+    /// Number of live files assigned to each cluster (`0..k`).
+    pub counts: Vec<u64>
+    /// Row-major `k * FEATURE_DIMS` centroids in normalized feature space.
+    pub centroids: Vec<f64>
+    /// Sum of squared distances to assigned centroids (`0.0` when `k <= 1`).
+    pub inertia: f64
+}
+
+priv fn effective_loc(lines: u64, bytes: u64) -> f64 {
+    if lines > 0 {
+        lines.to_f64()
+    } else {
+        bytes.to_f64() / BYTES_PER_FALLBACK_LINE
+    }
+}
+
+priv fn finite_f32(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0 }
+}
+
+/// Builds the row-major normalized feature matrix (`state.entries.len() * FEATURE_DIMS` floats)
+/// for the live files in `state`.
+///
+/// Each row holds `[churn, loc, coupling_degree, author_count]`, log-compressed (`log1p`) and
+/// min-max normalized per column into `[0.0, 1.0]`. Constant columns normalize to `0.0`.
+pub fn build_feature_matrix(
+    state: strata.CommitState,
+    coupling: strata.coupling.CouplingGraph,
+    authors: AuthorStats,
+) -> Vec<f32> {
+    let n = state.entries.len()
+    let mat: Vec<f32> = Vec.with_capacity(n * FEATURE_DIMS)
+    if n == 0 {
+        return mat
+    }
+
+    for e in state.entries {
+        let churn = finite_f32(std.f64.log1p(e.churn_count.to_f64()).to_f32())
+        let loc = finite_f32(std.f64.log1p(effective_loc(e.lines, e.bytes)).to_f32())
+        let deg = finite_f32(std.f64.log1p(coupling.coupling_degree(e.file_id).to_f64()).to_f32())
+        let auth = finite_f32(std.f64.log1p(authors.for_file(e.file_id).distinct_authors.to_f64()).to_f32())
+        mat.push(churn)
+        mat.push(loc)
+        mat.push(deg)
+        mat.push(auth)
+    }
+
+    // Min-max normalize each feature column into [0.0, 1.0].
+    for d in 0..FEATURE_DIMS {
+        let lo = mat[d]
+        let hi = mat[d]
+        for row in 1..n {
+            let v = mat[row * FEATURE_DIMS + d]
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+        let span = hi - lo
+        if span > 0.0 && std.f32.is_finite(span) {
+            for row in 0..n {
+                let ix = row * FEATURE_DIMS + d
+                mat[ix] = std.f32.clamp((mat[ix] - lo) / span, 0.0, 1.0)
+            }
+        } else {
+            for row in 0..n {
+                mat[row * FEATURE_DIMS + d] = 0.0
+            }
+        }
+    }
+
+    mat
+}
+
+/// Builds a `ClusterMap` using `ClusterConfig.default()` and the deterministic task layer.
+pub fn ClusterMap.build(
+    file_count: u64,
+    state: strata.CommitState,
+    coupling: strata.coupling.CouplingGraph,
+    authors: AuthorStats,
+) -> ClusterMap {
+    ClusterMap.build_with(file_count, state, coupling, authors, ClusterConfig.default())
+}
+
+/// Builds a `ClusterMap` with an explicit `ClusterConfig` under `std.tasks.Tasks.Deterministic`.
+pub fn ClusterMap.build_with(
+    file_count: u64,
+    state: strata.CommitState,
+    coupling: strata.coupling.CouplingGraph,
+    authors: AuthorStats,
+    cfg: ClusterConfig,
+) -> ClusterMap {
+    provide { std.tasks.Tasks.Deterministic } {
+        ClusterMap.build_with_tasks(file_count, state, coupling, authors, cfg)
+    }
+}
+
+priv fn single_cluster_map(file_count: u64, state: strata.CommitState) -> ClusterMap {
+    let assignments: Vec<u32> = Vec.filled(file_count, NO_CLUSTER)
+    for e in state.entries {
+        let fid = e.file_id.to_u64()
+        if fid < file_count {
+            assignments[fid] = 0u32
+        }
+    }
+    ClusterMap {
+        commit_ix: state.commit_ix,
+        k: 1,
+        assignments,
+        counts: [state.entries.len()],
+        centroids: Vec.filled(FEATURE_DIMS, 0.0),
+        inertia: 0.0,
+    }
+}
+
+/// Builds a `ClusterMap` using the caller's `std.tasks.Tasks` service and `kmeans.fit_f32`.
+pub fn ClusterMap.build_with_tasks(
+    file_count: u64,
+    state: strata.CommitState,
+    coupling: strata.coupling.CouplingGraph,
+    authors: AuthorStats,
+    cfg: ClusterConfig,
+) -> ClusterMap needs { std.tasks.Tasks } {
+    let n = state.entries.len()
+    if n == 0 {
+        return ClusterMap {
+            commit_ix: state.commit_ix,
+            k: 0,
+            assignments: Vec.filled(file_count, NO_CLUSTER),
+            counts: [],
+            centroids: [],
+            inertia: 0.0,
+        }
+    }
+
+    let eff_k = std.num.min(std.num.max(cfg.k, 1), n)
+    if eff_k == 1 {
+        return single_cluster_map(file_count, state)
+    }
+
+    let features = build_feature_matrix(state, coupling, authors)
+    let all_zero = for v in features {
+        if v != 0.0 {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_zero {
+        return single_cluster_map(file_count, state)
+    }
+
+    let opts = kmeans.Options {
+        k: eff_k,
+        algorithm: .Lloyd,
+        init: .PlusPlus,
+        metric: .Euclidean,
+        max_iter: std.num.max(cfg.max_iter, 1),
+        stop: .NoImprovement { threshold: 1.0e-6 },
+        seed: cfg.seed,
+        threads: 1,
+    }
+
+    let fitted = try kmeans.fit_f32(features, FEATURE_DIMS, opts)
+    match move fitted {
+        .Ok(model) => {
+            let assignments: Vec<u32> = Vec.filled(file_count, NO_CLUSTER)
+            for i in 0..n {
+                let fid = state.entries[i].file_id.to_u64()
+                if fid < file_count && i < model.labels.len() {
+                    assignments[fid] = model.labels[i]
+                }
+            }
+            ClusterMap {
+                commit_ix: state.commit_ix,
+                k: model.k,
+                assignments,
+                counts: model.counts,
+                centroids: model.centroids,
+                inertia: model.inertia,
+            }
+        }
+        .Err(_) => single_cluster_map(file_count, state)
+    }
+}
+
+/// Returns the assigned cluster id for `file_id`, or `.None` if the file is not live.
+pub fn ClusterMap.cluster_of(c: ClusterMap, file_id: u32) -> Option<u32> {
+    let ix = file_id.to_u64()
+    if ix >= c.assignments.len() {
+        return .None
+    }
+    let cid = c.assignments[ix]
+    if cid == NO_CLUSTER { .None } else { .Some(cid) }
+}

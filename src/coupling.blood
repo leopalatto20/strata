@@ -1,0 +1,792 @@
+namespace strata.coupling
+
+// Co-change coupling graph and glowing isometric sky arcs.
+//
+// `CouplingGraph` builds an undirected weighted graph (`graph.UnGraph` -> `graph.CsrUnGraph`)
+// over `Timeline.deltas`, counting how often each pair of files is modified in the same commit
+// while filtering out bulk commits that touch more than `CouplingConfig.max_commit_files` files.
+//
+// Query helpers expose per-file `coupling_degree` (distinct coupled neighbors), `weighted_degree`
+// (sum of incident co-change weights), `normalized_degree`, `edge_weight`, `top_neighbors`, and
+// `top_pairs_for_commit` / `top_pairs`.
+//
+// `build_active_arcs` projects coupled pairs into 2D screen-space quadratic Bézier `SkyArc`s
+// arching above the isometric city, and `paint_arcs` renders them into a `ui.canvas.Ctx` using
+// `quad_bezier` (outer glow + core) and `pulse` (sliding comet), strictly bounded by
+// `ui.canvas.CTX_STROKES` (256).
+
+/// Default maximum number of unique files in a commit before it is skipped as a bulk commit.
+pub const DEFAULT_MAX_COMMIT_FILES: u64 = 25
+
+/// Default minimum co-change count required to keep an edge in the coupling graph.
+pub const DEFAULT_MIN_WEIGHT: u32 = 1
+
+/// Default number of top coupled neighbors/pairs rendered as sky arcs.
+pub const DEFAULT_TOP_K: u64 = 16
+
+/// Strokes emitted per glowing sky arc (outer glow + core curve + sliding pulse).
+pub const STROKES_PER_ARC: u64 = 3
+
+/// Maximum number of arcs that fit inside a single `ui.canvas.Ctx` without dropping strokes.
+pub const MAX_ARCS: u64 = ui.canvas.CTX_STROKES / STROKES_PER_ARC
+
+/// Minimum vertical lift (in world units) of an arc's control point above the taller roof.
+priv const ARC_MIN_LIFT: f32 = 14.0
+
+/// Additional vertical lift per world unit of horizontal separation between building centers.
+priv const ARC_LIFT_PER_DIST: f32 = 0.28
+
+/// Maximum vertical lift (in world units) so long cross-city arcs stay inside the sky.
+priv const ARC_MAX_LIFT: f32 = 140.0
+
+/// Screen-space padding (in points) around an arc's control-point AABB for viewport culling.
+priv const ARC_CULL_PAD: f32 = 12.0
+
+/// Palette stops for sky arcs, interpolated from cool cyan (weaker) to electric magenta-amber (strongest).
+priv const ARC_COLOR_LOW: u32 = 0x38BDF8
+priv const ARC_COLOR_MID: u32 = 0x818CF8
+priv const ARC_COLOR_HIGH: u32 = 0xF472B6
+priv const ARC_PULSE_COLOR: u32 = 0xFFF7ED
+
+/// Base and minimum pulse travel periods, in nanoseconds.
+priv const PULSE_SLOW_NS: u64 = 2400000000
+priv const PULSE_FAST_NS: u64 = 1100000000
+
+// ---------------------------------------------------------------------------------------------
+// Configuration & data types
+// ---------------------------------------------------------------------------------------------
+
+/// Configuration controlling how co-change edges are extracted from commit history.
+@derive(Copy, Eq, Show)
+pub struct CouplingConfig {
+    /// Commits touching more than this many unique files are skipped as bulk commits.
+    pub max_commit_files: u64 = DEFAULT_MAX_COMMIT_FILES
+    /// Minimum co-change count required to include an edge in the graph.
+    pub min_weight: u32 = DEFAULT_MIN_WEIGHT
+}
+
+/// Returns the default coupling extraction configuration.
+pub fn CouplingConfig.default() -> CouplingConfig {
+    CouplingConfig {}
+}
+
+/// One neighbor coupled to a queried file, with its co-change count.
+@derive(Copy, Eq, Show)
+pub struct CoupledNeighbor {
+    pub file_id: u32
+    pub weight: u32
+}
+
+/// One undirected pair of coupled files (`a < b`), with its co-change count.
+@derive(Copy, Eq, Show)
+pub struct CoupledPair {
+    pub a: u32
+    pub b: u32
+    pub weight: u32
+}
+
+/// One projected quadratic Bézier sky arc ready to paint on a `ui.canvas.Ctx`.
+@derive(Copy, Show)
+pub struct SkyArc {
+    pub from_file: u32
+    pub to_file: u32
+    pub weight: u32
+    /// Normalized coupling strength in `[0.0, 1.0]`.
+    pub strength: f32
+    pub p0: ui.canvas.Pt
+    pub ctrl: ui.canvas.Pt
+    pub p1: ui.canvas.Pt
+}
+
+/// Weighted co-change coupling graph over a repository's union of file ids (`0..file_count`).
+pub struct CouplingGraph {
+    /// Compact CSR undirected graph; node `i` corresponds to `file_id = i` and edge weights
+    /// store co-change counts.
+    pub csr: graph.CsrUnGraph<u32, u32>
+    /// Configuration used to build this graph.
+    pub config: CouplingConfig
+    /// Number of commits that contributed at least one co-change pair.
+    pub commits_used: u64
+    /// Number of commits skipped because they exceeded `config.max_commit_files`.
+    pub skipped_bulk_commits: u64
+    /// Sum of incident edge weights per `file_id`.
+    priv weighted_degrees: Vec<u64>
+    /// All graph edges pre-sorted by descending `weight`, then ascending `(a, b)`.
+    priv sorted_pairs: Vec<CoupledPair>
+    /// Strongest edge weight in the graph (`0` if there are no edges).
+    priv max_edge_weight: u32
+    /// Largest `weighted_degree` across all files (`0` if there are no edges).
+    priv max_w_degree: u64
+}
+
+// ---------------------------------------------------------------------------------------------
+// Construction
+// ---------------------------------------------------------------------------------------------
+
+/// Builds a `CouplingGraph` from `timeline` using `CouplingConfig.default()`.
+pub fn CouplingGraph.build(timeline: strata.Timeline) -> CouplingGraph {
+    CouplingGraph.build_with(timeline, CouplingConfig.default())
+}
+
+/// Builds a `CouplingGraph` from `timeline` using an explicit `CouplingConfig`.
+pub fn CouplingGraph.build_with(timeline: strata.Timeline, cfg: CouplingConfig) -> CouplingGraph {
+    CouplingGraph.from_deltas(timeline.file_count(), timeline.deltas, cfg)
+}
+
+/// Builds a `CouplingGraph` directly from `file_count` and a slice of `CommitDelta`s.
+pub fn CouplingGraph.from_deltas(
+    file_count: u64, deltas: [strata.CommitDelta], cfg: CouplingConfig,
+) -> CouplingGraph {
+    let pair_weights: Map<u64, u32> = Map.new()
+    let commits_used: u64 = 0
+    let skipped_bulk_commits: u64 = 0
+    let touched: Vec<u32> = []
+
+    for delta in deltas {
+        touched.clear()
+        for ch in delta.changes {
+            if ch.file_id.to_u64() < file_count {
+                touched.push(ch.file_id)
+            }
+        }
+        dedup_sorted_u32(mut touched)
+        let n = touched.len()
+        if n > cfg.max_commit_files {
+            skipped_bulk_commits += 1
+            continue
+        }
+        if n < 2 {
+            continue
+        }
+        commits_used += 1
+        for i in 0..n {
+            let a = touched[i]
+            for j in (i + 1)..n {
+                let b = touched[j]
+                let key = pair_key(a, b)
+                let prev = pair_weights.lookup(key) ?? 0u32
+                let next = if prev < std.u32.MAX { prev + 1u32 } else { std.u32.MAX }
+                pair_weights.insert(key, next)
+            }
+        }
+    }
+
+    let un: graph.UnGraph<u32, u32> = graph.UnGraph.new()
+    for i in 0..file_count {
+        let _ = un.add_node(i.to_u32()) catch {
+            graph.Error.InvalidNode { .. }
+            | graph.Error.InvalidEdge { .. }
+            | graph.Error.CapacityExceeded
+            | graph.Error.Cycle { .. }
+            | graph.Error.NegativeWeight { .. }
+            | graph.Error.NonFiniteWeight { .. }
+            | graph.Error.NegativeCycle { .. }
+            | graph.Error.DistanceOverflow => graph.NodeId { raw: i.to_u32() }
+        }
+    }
+
+    let weighted_degrees: Vec<u64> = Vec.filled(file_count, 0u64)
+    let sorted_pairs: Vec<CoupledPair> = []
+    let max_edge_weight: u32 = 0
+    let min_w = if cfg.min_weight == 0 { 1u32 } else { cfg.min_weight }
+
+    let keys = pair_weights.keys_view()
+    for key in keys {
+        let w = pair_weights.lookup(key) ?? 0u32
+        if w < min_w {
+            continue
+        }
+        let a = (key >> 32).to_u32()
+        let b = (key & 0xFFFFFFFFu64).to_u32()
+        let na = graph.NodeId { raw: a }
+        let nb = graph.NodeId { raw: b }
+        let _ = un.add_edge(na, nb, w) catch {
+            graph.Error.InvalidNode { .. }
+            | graph.Error.InvalidEdge { .. }
+            | graph.Error.CapacityExceeded
+            | graph.Error.Cycle { .. }
+            | graph.Error.NegativeWeight { .. }
+            | graph.Error.NonFiniteWeight { .. }
+            | graph.Error.NegativeCycle { .. }
+            | graph.Error.DistanceOverflow => graph.EdgeId { raw: 0u32 }
+        }
+        sorted_pairs.push(CoupledPair { a, b, weight: w })
+        let wu = w.to_u64()
+        weighted_degrees[a.to_u64()] += wu
+        weighted_degrees[b.to_u64()] += wu
+        if w > max_edge_weight {
+            max_edge_weight = w
+        }
+    }
+
+    sorted_pairs.sort_by { x, y => cmp_pair(x, y) }
+
+    let max_w_degree: u64 = 0
+    for wd in weighted_degrees {
+        if wd > max_w_degree {
+            max_w_degree = wd
+        }
+    }
+
+    let csr = un.to_csr()
+    CouplingGraph {
+        csr,
+        config: cfg,
+        commits_used,
+        skipped_bulk_commits,
+        weighted_degrees,
+        sorted_pairs,
+        max_edge_weight,
+        max_w_degree,
+    }
+}
+
+priv fn pair_key(a: u32, b: u32) -> u64 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    (lo.to_u64() << 32) | hi.to_u64()
+}
+
+priv fn dedup_sorted_u32(mut xs: Vec<u32>) {
+    if xs.len() <= 1 {
+        return
+    }
+    xs.sort()
+    let write: u64 = 1
+    for read in 1..xs.len() {
+        if xs[read] != xs[write - 1] {
+            xs[write] = xs[read]
+            write += 1
+        }
+    }
+    while xs.len() > write {
+        let _ = xs.pop() catch { NotFound => break }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Query APIs
+// ---------------------------------------------------------------------------------------------
+
+/// Number of file nodes in the coupling graph.
+pub fn CouplingGraph.file_count(g: CouplingGraph) -> u64 {
+    g.csr.node_count()
+}
+
+/// Number of undirected co-change edges in the coupling graph.
+pub fn CouplingGraph.edge_count(g: CouplingGraph) -> u64 {
+    g.csr.edge_count()
+}
+
+/// Maximum edge weight (co-change count) across the entire graph (`0` if empty).
+pub fn CouplingGraph.max_weight(g: CouplingGraph) -> u32 {
+    g.max_edge_weight
+}
+
+/// Maximum weighted degree across all files (`0` if empty).
+pub fn CouplingGraph.max_weighted_degree(g: CouplingGraph) -> u64 {
+    g.max_w_degree
+}
+
+priv fn csr_degree(g: CouplingGraph, file_id: u32) -> u64 {
+    g.csr.degree(graph.NodeId { raw: file_id }) catch {
+        graph.Error.InvalidNode { .. }
+        | graph.Error.InvalidEdge { .. }
+        | graph.Error.CapacityExceeded
+        | graph.Error.Cycle { .. }
+        | graph.Error.NegativeWeight { .. }
+        | graph.Error.NonFiniteWeight { .. }
+        | graph.Error.NegativeCycle { .. }
+        | graph.Error.DistanceOverflow => 0
+    }
+}
+
+/// Unweighted coupling degree of `file_id`: number of distinct files coupled with it.
+/// Returns `0` if `file_id` is out of range or has no coupled neighbors.
+pub fn CouplingGraph.coupling_degree(g: CouplingGraph, file_id: u32) -> u64 {
+    if file_id.to_u64() >= g.csr.node_count() {
+        return 0
+    }
+    csr_degree(g, file_id)
+}
+
+/// Top-level convenience alias for `CouplingGraph.coupling_degree` (for consumers such as `strata.cluster`).
+pub fn coupling_degree(g: CouplingGraph, file_id: u32) -> u64 {
+    g.coupling_degree(file_id)
+}
+
+/// Weighted coupling degree of `file_id`: sum of co-change weights across all incident edges.
+/// Returns `0` if `file_id` is out of range.
+pub fn CouplingGraph.weighted_degree(g: CouplingGraph, file_id: u32) -> u64 {
+    let ix = file_id.to_u64()
+    if ix >= g.weighted_degrees.len() {
+        return 0
+    }
+    g.weighted_degrees[ix]
+}
+
+/// Top-level convenience alias for `CouplingGraph.weighted_degree`.
+pub fn weighted_degree(g: CouplingGraph, file_id: u32) -> u64 {
+    g.weighted_degree(file_id)
+}
+
+/// Normalized weighted coupling degree of `file_id` in `[0.0, 1.0]`.
+pub fn CouplingGraph.normalized_degree(g: CouplingGraph, file_id: u32) -> f32 {
+    if g.max_w_degree == 0 {
+        return 0.0
+    }
+    std.f32.clamp(g.weighted_degree(file_id).to_f32() / g.max_w_degree.to_f32(), 0.0, 1.0)
+}
+
+/// Normalized coupling strength of an edge weight in `[0.0, 1.0]`.
+pub fn CouplingGraph.edge_strength(g: CouplingGraph, weight: u32) -> f32 {
+    if g.max_edge_weight == 0 || weight == 0 {
+        return 0.0
+    }
+    std.f32.clamp(weight.to_f32() / g.max_edge_weight.to_f32(), 0.0, 1.0)
+}
+
+/// Co-change weight between `a` and `b`, or `0` if uncoupled or out of range.
+pub fn CouplingGraph.edge_weight(g: CouplingGraph, a: u32, b: u32) -> u32 {
+    if a == b || a.to_u64() >= g.csr.node_count() || b.to_u64() >= g.csr.node_count() {
+        return 0
+    }
+    let nbrs = g.csr.neighbor_ids_raw(graph.NodeId { raw: a }) catch {
+        graph.Error.InvalidNode { .. }
+        | graph.Error.InvalidEdge { .. }
+        | graph.Error.CapacityExceeded
+        | graph.Error.Cycle { .. }
+        | graph.Error.NegativeWeight { .. }
+        | graph.Error.NonFiniteWeight { .. }
+        | graph.Error.NegativeCycle { .. }
+        | graph.Error.DistanceOverflow => return 0
+    }
+    let wts = g.csr.edge_weights_of(graph.NodeId { raw: a }) catch {
+        graph.Error.InvalidNode { .. }
+        | graph.Error.InvalidEdge { .. }
+        | graph.Error.CapacityExceeded
+        | graph.Error.Cycle { .. }
+        | graph.Error.NegativeWeight { .. }
+        | graph.Error.NonFiniteWeight { .. }
+        | graph.Error.NegativeCycle { .. }
+        | graph.Error.DistanceOverflow => return 0
+    }
+    let n = std.num.min(nbrs.len(), wts.len())
+    for i in 0..n {
+        if nbrs[i] == b {
+            return wts[i]
+        }
+    }
+    0
+}
+
+/// All coupled neighbors of `file_id`, sorted by descending `weight` then ascending `file_id`.
+pub fn CouplingGraph.neighbors(g: CouplingGraph, file_id: u32) -> Vec<CoupledNeighbor> {
+    if file_id.to_u64() >= g.csr.node_count() {
+        return []
+    }
+    let nbrs = g.csr.neighbor_ids_raw(graph.NodeId { raw: file_id }) catch {
+        graph.Error.InvalidNode { .. }
+        | graph.Error.InvalidEdge { .. }
+        | graph.Error.CapacityExceeded
+        | graph.Error.Cycle { .. }
+        | graph.Error.NegativeWeight { .. }
+        | graph.Error.NonFiniteWeight { .. }
+        | graph.Error.NegativeCycle { .. }
+        | graph.Error.DistanceOverflow => return []
+    }
+    let wts = g.csr.edge_weights_of(graph.NodeId { raw: file_id }) catch {
+        graph.Error.InvalidNode { .. }
+        | graph.Error.InvalidEdge { .. }
+        | graph.Error.CapacityExceeded
+        | graph.Error.Cycle { .. }
+        | graph.Error.NegativeWeight { .. }
+        | graph.Error.NonFiniteWeight { .. }
+        | graph.Error.NegativeCycle { .. }
+        | graph.Error.DistanceOverflow => return []
+    }
+    let n = std.num.min(nbrs.len(), wts.len())
+    let out: Vec<CoupledNeighbor> = Vec.with_capacity(n)
+    for i in 0..n {
+        out.push(CoupledNeighbor { file_id: nbrs[i], weight: wts[i] })
+    }
+    out.sort_by { a, b => cmp_neighbor(a, b) }
+    out
+}
+
+/// Top-`k` coupled neighbors of `file_id`, sorted by descending `weight` then ascending `file_id`.
+pub fn CouplingGraph.top_neighbors(g: CouplingGraph, file_id: u32, k: u64) -> Vec<CoupledNeighbor> {
+    if k == 0 {
+        return []
+    }
+    let all = g.neighbors(file_id)
+    if all.len() <= k {
+        return all
+    }
+    all.slice(0, k)
+}
+
+priv fn contains_sorted_u32(xs: [u32], target: u32) -> bool {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let v = xs[mid]
+        if v < target {
+            lo = mid + 1
+        } else if v > target {
+            hi = mid
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Top-`k` coupled pairs among files touched in `delta`, sorted by descending `weight` then `(a, b)`.
+/// Commits exceeding `g.config.max_commit_files` unique files return empty.
+pub fn CouplingGraph.top_pairs_for_commit(
+    g: CouplingGraph, delta: strata.CommitDelta, k: u64,
+) -> Vec<CoupledPair> {
+    if k == 0 {
+        return []
+    }
+    let touched: Vec<u32> = []
+    let limit = g.file_count()
+    for ch in delta.changes {
+        if ch.file_id.to_u64() < limit {
+            touched.push(ch.file_id)
+        }
+    }
+    dedup_sorted_u32(mut touched)
+    let n = touched.len()
+    if n < 2 || n > g.config.max_commit_files {
+        return []
+    }
+    let pairs: Vec<CoupledPair> = []
+    for i in 0..n {
+        let a = touched[i]
+        let nbrs = g.csr.neighbor_ids_raw(graph.NodeId { raw: a }) catch {
+            graph.Error.InvalidNode { .. }
+            | graph.Error.InvalidEdge { .. }
+            | graph.Error.CapacityExceeded
+            | graph.Error.Cycle { .. }
+            | graph.Error.NegativeWeight { .. }
+            | graph.Error.NonFiniteWeight { .. }
+            | graph.Error.NegativeCycle { .. }
+            | graph.Error.DistanceOverflow => continue
+        }
+        let wts = g.csr.edge_weights_of(graph.NodeId { raw: a }) catch {
+            graph.Error.InvalidNode { .. }
+            | graph.Error.InvalidEdge { .. }
+            | graph.Error.CapacityExceeded
+            | graph.Error.Cycle { .. }
+            | graph.Error.NegativeWeight { .. }
+            | graph.Error.NonFiniteWeight { .. }
+            | graph.Error.NegativeCycle { .. }
+            | graph.Error.DistanceOverflow => continue
+        }
+        let m = std.num.min(nbrs.len(), wts.len())
+        for j in 0..m {
+            let b = nbrs[j]
+            if a < b && contains_sorted_u32(touched, b) {
+                pairs.push(CoupledPair { a, b, weight: wts[j] })
+            }
+        }
+    }
+    pairs.sort_by { x, y => cmp_pair(x, y) }
+    if pairs.len() <= k {
+        pairs
+    } else {
+        pairs.slice(0, k)
+    }
+}
+
+/// Top-`k` strongest coupled pairs across the entire graph, sorted by descending `weight` then `(a, b)`.
+pub fn CouplingGraph.top_pairs(g: CouplingGraph, k: u64) -> Vec<CoupledPair> {
+    if k == 0 || g.sorted_pairs.is_empty() {
+        return []
+    }
+    let n = std.num.min(k, g.sorted_pairs.len())
+    g.sorted_pairs.slice(0, n)
+}
+
+priv fn cmp_neighbor(a: CoupledNeighbor, b: CoupledNeighbor) -> Ordering {
+    if a.weight > b.weight {
+        .Less
+    } else if a.weight < b.weight {
+        .Greater
+    } else if a.file_id < b.file_id {
+        .Less
+    } else if a.file_id > b.file_id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_pair(x: CoupledPair, y: CoupledPair) -> Ordering {
+    if x.weight > y.weight {
+        .Less
+    } else if x.weight < y.weight {
+        .Greater
+    } else if x.a < y.a {
+        .Less
+    } else if x.a > y.a {
+        .Greater
+    } else if x.b < y.b {
+        .Less
+    } else if x.b > y.b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Isometric Sky Arc Projection & Canvas Rendering
+// ---------------------------------------------------------------------------------------------
+
+/// Looks up `file_id` in `state.entries` (sorted by `file_id`).
+priv fn live_entry(state: strata.CommitState, file_id: u32) -> Option<strata.FileEntry> {
+    let lo: u64 = 0
+    let hi = state.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let f = state.entries[mid].file_id
+        if f < file_id {
+            lo = mid + 1
+        } else if f > file_id {
+            hi = mid
+        } else {
+            return .Some(state.entries[mid])
+        }
+    }
+    .None
+}
+
+/// Projects one coupled pair `(from_file, to_file)` into a screen-space quadratic Bézier `SkyArc`
+/// arching between their roof centers, or `.None` if either file is not live at `state` or lacks a lot.
+pub fn build_arc(
+    from_file: u32,
+    to_file: u32,
+    weight: u32,
+    strength: f32,
+    layout: strata.layout.CityLayout,
+    state: strata.CommitState,
+    cam: strata.iso.Camera,
+    vw: f32,
+    vh: f32,
+) -> Option<SkyArc> {
+    if from_file == to_file || weight == 0 || !(cam.zoom > 0.0) || !(vw > 0.0) || !(vh > 0.0) {
+        return .None
+    }
+    let .Some(lot_a) = layout.lot_for(from_file) else { return .None }
+    let .Some(lot_b) = layout.lot_for(to_file) else { return .None }
+    if !(lot_a.w > 0.0) || !(lot_a.h > 0.0) || !(lot_b.w > 0.0) || !(lot_b.h > 0.0) {
+        return .None
+    }
+    let .Some(ent_a) = live_entry(state, from_file) else { return .None }
+    let .Some(ent_b) = live_entry(state, to_file) else { return .None }
+
+    let ax = lot_a.x + lot_a.w * 0.5
+    let ay = lot_a.y + lot_a.h * 0.5
+    let az = strata.lens.building_height(ent_a.lines, ent_a.bytes)
+
+    let bx = lot_b.x + lot_b.w * 0.5
+    let by = lot_b.y + lot_b.h * 0.5
+    let bz = strata.lens.building_height(ent_b.lines, ent_b.bytes)
+
+    let dx = bx - ax
+    let dy = by - ay
+    let dist = std.f32.sqrt(dx * dx + dy * dy)
+    let lift = std.f32.clamp(ARC_MIN_LIFT + dist * ARC_LIFT_PER_DIST, ARC_MIN_LIFT, ARC_MAX_LIFT)
+
+    let mx = (ax + bx) * 0.5
+    let my = (ay + by) * 0.5
+    let mz = std.f32.max(az, bz) + lift
+
+    let sp0 = strata.iso.project(cam, vw, vh, ax, ay, az)
+    let sctrl = strata.iso.project(cam, vw, vh, mx, my, mz)
+    let sp1 = strata.iso.project(cam, vw, vh, bx, by, bz)
+
+    let min_x = std.f32.min(sp0.x, std.f32.min(sctrl.x, sp1.x)) - ARC_CULL_PAD
+    let max_x = std.f32.max(sp0.x, std.f32.max(sctrl.x, sp1.x)) + ARC_CULL_PAD
+    let min_y = std.f32.min(sp0.y, std.f32.min(sctrl.y, sp1.y)) - ARC_CULL_PAD
+    let max_y = std.f32.max(sp0.y, std.f32.max(sctrl.y, sp1.y)) + ARC_CULL_PAD
+    if max_x < 0.0 || min_x > vw || max_y < 0.0 || min_y > vh {
+        return .None
+    }
+
+    .Some(SkyArc {
+        from_file,
+        to_file,
+        weight,
+        strength: std.f32.clamp(strength, 0.0, 1.0),
+        p0: ui.canvas.Pt.new(sp0.x, sp0.y),
+        ctrl: ui.canvas.Pt.new(sctrl.x, sctrl.y),
+        p1: ui.canvas.Pt.new(sp1.x, sp1.y),
+    })
+}
+
+/// Builds up to `min(top_k, MAX_ARCS)` sky arcs from `file_id` to its strongest live coupled neighbors.
+pub fn build_neighbor_arcs(
+    g: CouplingGraph,
+    file_id: u32,
+    layout: strata.layout.CityLayout,
+    state: strata.CommitState,
+    cam: strata.iso.Camera,
+    vw: f32,
+    vh: f32,
+    top_k: u64,
+) -> Vec<SkyArc> {
+    let cap = std.num.min(top_k, MAX_ARCS)
+    if cap == 0 {
+        return []
+    }
+    let nbrs = g.neighbors(file_id)
+    let out: Vec<SkyArc> = []
+    for n in nbrs {
+        if out.len() >= cap {
+            break
+        }
+        let s = g.edge_strength(n.weight)
+        if build_arc(file_id, n.file_id, n.weight, s, layout, state, cam, vw, vh) is .Some(arc) {
+            out.push(arc)
+        }
+    }
+    out
+}
+
+/// Builds up to `min(top_k, MAX_ARCS)` sky arcs from a list of `CoupledPair`s whose endpoints are live.
+pub fn build_pair_arcs(
+    g: CouplingGraph,
+    pairs: [CoupledPair],
+    layout: strata.layout.CityLayout,
+    state: strata.CommitState,
+    cam: strata.iso.Camera,
+    vw: f32,
+    vh: f32,
+    top_k: u64,
+) -> Vec<SkyArc> {
+    let cap = std.num.min(top_k, MAX_ARCS)
+    if cap == 0 {
+        return []
+    }
+    let out: Vec<SkyArc> = []
+    for p in pairs {
+        if out.len() >= cap {
+            break
+        }
+        let s = g.edge_strength(p.weight)
+        if build_arc(p.a, p.b, p.weight, s, layout, state, cam, vw, vh) is .Some(arc) {
+            out.push(arc)
+        }
+    }
+    out
+}
+
+/// Computes the active set of sky arcs to draw for the current viewport state.
+///
+/// - When `active_file` is `.Some(fid)` (hovered or selected building), returns up to `top_k`
+///   arcs to its strongest live coupled neighbors.
+/// - Otherwise, when `show_all` is `true`, returns up to `top_k` arcs for the active commit's
+///   coupled pairs (falling back to the strongest live repository-wide pairs if the commit has
+///   no coupled pairs).
+/// - Otherwise returns an empty `Vec`.
+pub fn build_active_arcs(
+    g: CouplingGraph,
+    timeline: strata.Timeline,
+    layout: strata.layout.CityLayout,
+    state: strata.CommitState,
+    cam: strata.iso.Camera,
+    vw: f32,
+    vh: f32,
+    active_file: Option<u32>,
+    show_all: bool,
+    top_k: u64,
+) -> Vec<SkyArc> {
+    if active_file is .Some(fid) {
+        return build_neighbor_arcs(g, fid, layout, state, cam, vw, vh, top_k)
+    }
+    if !show_all {
+        return []
+    }
+    let cap = std.num.min(top_k, MAX_ARCS)
+    if cap == 0 {
+        return []
+    }
+    if state.commit_ix < timeline.deltas.len() {
+        let commit_pairs = g.top_pairs_for_commit(timeline.deltas[state.commit_ix], std.u64.MAX)
+        let commit_arcs = build_pair_arcs(g, commit_pairs, layout, state, cam, vw, vh, cap)
+        if !commit_arcs.is_empty() {
+            return commit_arcs
+        }
+    }
+    build_pair_arcs(g, g.sorted_pairs, layout, state, cam, vw, vh, cap)
+}
+
+/// Linearly interpolates two sRGB colors.
+priv fn lerp_rgb(a: strata.lens.Rgb, b: strata.lens.Rgb, t: f32) -> strata.lens.Rgb {
+    let u = std.f32.clamp(t, 0.0, 1.0)
+    let r = std.f32.clamp(a.r.to_f32() + (b.r.to_f32() - a.r.to_f32()) * u + 0.5, 0.0, 255.0).to_u8()
+    let g = std.f32.clamp(a.g.to_f32() + (b.g.to_f32() - a.g.to_f32()) * u + 0.5, 0.0, 255.0).to_u8()
+    let bl = std.f32.clamp(a.b.to_f32() + (b.b.to_f32() - a.b.to_f32()) * u + 0.5, 0.0, 255.0).to_u8()
+    strata.lens.Rgb { r, g, b: bl }
+}
+
+/// Interpolates the arc sRGB color from cool cyan (low strength) through indigo to magenta (high).
+priv fn arc_color(strength: f32, alpha: f32) -> ui.Color {
+    let t = std.f32.clamp(strength, 0.0, 1.0)
+    let lo = strata.lens.Rgb.hex(ARC_COLOR_LOW)
+    let mid = strata.lens.Rgb.hex(ARC_COLOR_MID)
+    let hi = strata.lens.Rgb.hex(ARC_COLOR_HIGH)
+    let rgb = if t <= 0.5 {
+        lerp_rgb(lo, mid, t * 2.0)
+    } else {
+        lerp_rgb(mid, hi, (t - 0.5) * 2.0)
+    }
+    rgb.to_color(alpha)
+}
+
+/// Paints `arcs` into `c` using `quad_bezier` (outer glow + core) and `pulse` (sliding comet),
+/// strictly respecting `ui.canvas.CTX_STROKES` (256) so no strokes are ever dropped.
+///
+/// Returns the number of arcs painted.
+pub fn paint_arcs(mut c: ui.canvas.Ctx, arcs: [SkyArc]) -> u64 {
+    let painted: u64 = 0
+    for arc in arcs {
+        if c.len() + STROKES_PER_ARC > ui.canvas.CTX_STROKES {
+            break
+        }
+        let s = std.f32.clamp(arc.strength, 0.0, 1.0)
+        let glow_w = 5.5 + s * 4.5
+        let core_w = 1.4 + s * 1.8
+        let pulse_w = core_w + 1.1
+
+        let glow_st = ui.canvas.StrokeStyle {
+            width: glow_w,
+            ink: arc_color(s, 0.16 + s * 0.12),
+            caps: 1u32,
+        }
+        let core_st = ui.canvas.StrokeStyle {
+            width: core_w,
+            ink: arc_color(s, 0.58 + s * 0.34),
+            caps: 1u32,
+        }
+        let span_ns = (PULSE_SLOW_NS - PULSE_FAST_NS).to_f32()
+        let period_ns = PULSE_SLOW_NS - (span_ns * s).to_u64()
+        let pulse_st = ui.canvas.StrokeStyle {
+            width: pulse_w,
+            ink: ui.Color.from_rgb(ARC_PULSE_COLOR, 0.85 + s * 0.15),
+            caps: 1u32,
+            drift: ui.canvas.Drift.Slide { period_ns },
+        }
+
+        c.quad_bezier(arc.p0, arc.ctrl, arc.p1, glow_st)
+        c.quad_bezier(arc.p0, arc.ctrl, arc.p1, core_st)
+        c.pulse(arc.p0, arc.ctrl, arc.p1, 0.0, 0.24, 14.0, pulse_st)
+        painted += 1
+    }
+    painted
+}

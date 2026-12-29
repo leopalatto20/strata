@@ -11,6 +11,8 @@ Package {
         Dep { name: "syntax", source: .Blood }
         Dep { name: "motion", source: .Blood }
         Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "graph", source: .Blood }
+        Dep { name: "kmeans", source: .Blood, caps: [.Scheduler] }
         Dep { name: "tree_sitter", source: .Blood, caps: [.Random] }
     ]
     grants: [
