@@ -288,7 +288,11 @@ priv fn prism_is_in_front(a: Prism, b: Prism) -> bool {
     compare_prism_depth(a, b) is .Greater
 }
 
-/// Sorts a slice of `Prism`s in place into back-to-front painter's order by `compare_prism_depth`.
+/// Sorts a slice of `Prism`s in place into back-to-front painter's order by `compare_prism_depth`
+/// (`wx + wy` center depth key).
+///
+/// Note: for disjoint prisms with unequal ground footprints (such as treemap rectangles), the
+/// `wx + wy` center key can disagree with exact separating-axis occlusion used by `hit_test`.
 pub fn sort_prisms_back_to_front(mut prisms: [Prism]) {
     prisms.sort_by { a, b => compare_prism_depth(a, b) }
 }
