@@ -31,6 +31,42 @@ pub const TRIS_PER_BUILDING: u64 = 6
 /// Triangles emitted per district pad and per base shadow (1 quad).
 pub const TRIS_PER_GROUND_QUAD: u64 = 2
 
+/// Tick interval for per-building spring height and refactor burst animations (~60 fps).
+pub const ANIM_TICK_MS: u64 = 16
+/// Fixed step duration (in seconds) per animation tick.
+pub const ANIM_DT: f32 = 0.016
+
+/// Spring used when a newly created file rises out of the ground.
+pub const RISE_SPRING: motion.Spring = motion.Spring { duration: 0.38, bounce: 0.14 }
+/// Spring used when a deleted file collapses into the ground (critically damped, no bounce).
+pub const COLLAPSE_SPRING: motion.Spring = motion.Spring { duration: 0.30, bounce: 0.0 }
+/// Spring used when a live file's height changes between commits.
+pub const RESIZE_SPRING: motion.Spring = motion.Spring { duration: 0.32, bounce: 0.08 }
+/// Spring used to smoothly decay refactor burst highlights back to `0`.
+pub const BURST_SPRING: motion.Spring = motion.Spring { duration: 0.65, bounce: 0.0 }
+
+/// Convergence threshold for building height springs, in world units.
+pub const HEIGHT_SETTLE_EPS: f32 = 0.02
+/// Convergence threshold for refactor burst highlight decay, in `[0, 1]`.
+pub const BURST_SETTLE_EPS: f32 = 0.005
+/// Minimum animated height below which a collapsing (deleted) building is no longer drawn.
+pub const COLLAPSE_VISIBLE_EPS: f32 = 0.12
+
+/// Minimum total line churn (`lines_added + lines_deleted`) that triggers a major refactor burst.
+pub const REFACTOR_BURST_MIN_CHURN: u64 = 30
+/// Minimum fractional line change (with at least `REFACTOR_BURST_MIN_LINES` changed) for a burst.
+pub const REFACTOR_BURST_MIN_RATIO: f32 = 0.25
+/// Floor on changed lines for ratio-triggered refactor bursts so tiny edits don't flash.
+pub const REFACTOR_BURST_MIN_LINES: u64 = 10
+
+/// Warm golden-white highlight blended onto buildings undergoing a major refactor burst.
+pub const REFACTOR_BURST_RGB: u32 = 0xFFE484
+/// Maximum blend weight toward `REFACTOR_BURST_RGB` at peak burst intensity `1.0`.
+priv const BURST_COLOR_MIX: f32 = 0.72
+
+/// Sentinel stored in `SceneBuffers.entry_ix` for a deleted building still collapsing.
+priv const ENTRY_ABSENT: u64 = std.u64.MAX
+
 /// Inputs for one frame that are not part of the layout or commit state.
 @derive(Copy, Show)
 pub struct SceneParams {
@@ -237,6 +273,431 @@ pub fn render_scene_with(
     }
 }
 
+/// Renders one frame like `render_scene`, incorporating per-building complexity height factors,
+/// spring-interpolated rise/collapse/resize heights from `anim`, and refactor burst highlights.
+///
+/// Steady-state frames on warm `SceneBuffers` perform zero heap allocations.
+pub fn render_scene_animated(
+    mut buf: SceneBuffers,
+    layout: strata.layout.CityLayout,
+    state: strata.CommitState,
+    paths: [str],
+    params: SceneParams,
+    complexity_factors: [f32],
+    anim: BuildingAnimator,
+) -> RenderStats {
+    render_scene_animated_with(mut buf, layout, state, paths, [], [], params, complexity_factors, anim)
+}
+
+/// Renders one frame combining `Authors`/`Clusters` lens data (`authors`, `clusters`) with
+/// complexity-scaled spring heights, deletion collapse, and refactor burst highlights.
+///
+/// Steady-state frames on warm `SceneBuffers` perform zero heap allocations.
+pub fn render_scene_animated_with(
+    mut buf: SceneBuffers,
+    layout: strata.layout.CityLayout,
+    state: strata.CommitState,
+    paths: [str],
+    authors: [strata.cluster.FileAuthorStats],
+    clusters: [u32],
+    params: SceneParams,
+    complexity_factors: [f32],
+    anim: BuildingAnimator,
+) -> RenderStats {
+    buf.clear()
+    let stats = RenderStats {
+        visible_buildings: 0,
+        district_pads: 0,
+        ao_shadows: 0,
+        ground_tris: 0,
+        building_tris: 0,
+        total_tris: 0,
+    }
+    if !(params.cam.zoom > 0.0) {
+        return stats
+    }
+    ensure_order(mut buf, layout)
+
+    emit_districts(mut buf, layout, params)
+    collect_buildings_animated(mut buf, layout, state, params, complexity_factors, anim)
+    for k in 0..buf.prisms.len() {
+        emit_shadow(mut buf.tris, params, buf.prisms[k])
+    }
+    for k in 0..buf.prisms.len() {
+        let prism = buf.prisms[k]
+        let fid = prism.file_id.to_u64()
+        let eix = buf.entry_ix[k]
+        let contention: f32 = if fid < authors.len() { authors[fid].contention } else { 0.0 }
+        let base = if eix != ENTRY_ABSENT {
+            let entry = state.entries[eix]
+            let primary_author = if fid < authors.len() {
+                authors[fid].primary_author_id
+            } else {
+                entry.last_author_id
+            }
+            let cluster_id = if fid < clusters.len() { clusters[fid] } else { strata.cluster.NO_CLUSTER }
+            if fid < paths.len() {
+                strata.lens.lens_rgb_for(
+                    params.lens,
+                    paths[fid],
+                    entry.last_touched_commit,
+                    state.commit_ix,
+                    params.heat_decay,
+                    primary_author,
+                    contention,
+                    cluster_id,
+                )
+            } else {
+                strata.lens.lens_rgb_for(
+                    params.lens,
+                    "",
+                    entry.last_touched_commit,
+                    state.commit_ix,
+                    params.heat_decay,
+                    primary_author,
+                    contention,
+                    cluster_id,
+                )
+            }
+        } else if fid < anim.slots.len() {
+            // Deleted building collapsing into the ground: keep its last tone, gently dimmed.
+            strata.lens.Rgb.mix(anim.slots[fid].last_rgb, strata.lens.Rgb.hex(strata.lens.BACKGROUND_RGB), 0.35)
+        } else {
+            strata.lens.Rgb.hex(strata.lens.BACKGROUND_RGB)
+        }
+        let burst = anim.burst_of(prism.file_id)
+        let lit = if burst > BURST_SETTLE_EPS {
+            strata.lens.Rgb.mix(base, strata.lens.Rgb.hex(REFACTOR_BURST_RGB), std.f32.clamp(burst, 0.0, 1.0) * BURST_COLOR_MIX)
+        } else {
+            base
+        }
+        let in_district = if params.focus is .District(d) {
+            district_within(layout, prism.district_id, d)
+        } else {
+            false
+        }
+        let emphasis = strata.lens.building_emphasis(params.focus, prism.file_id, in_district, params.hovered, params.selected)
+        let raw_shades = strata.lens.shade_faces(strata.lens.apply_emphasis(lit, emphasis))
+        let shades = if eix != ENTRY_ABSENT && params.lens == .Authors && emphasis != .Dimmed {
+            strata.lens.apply_contention_glow(raw_shades, contention)
+        } else {
+            raw_shades
+        }
+        emit_prism(mut buf.tris, params, prism, shades)
+    }
+
+    let pads = buf.districts.len()
+    let buildings = buf.prisms.len()
+    let ground = (pads + buildings) * TRIS_PER_GROUND_QUAD
+    let building_tris = buildings * TRIS_PER_BUILDING
+    RenderStats {
+        visible_buildings: buildings,
+        district_pads: pads,
+        ao_shadows: buildings,
+        ground_tris: ground,
+        building_tris,
+        total_tris: ground + building_tris,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-building spring animation & refactor burst state
+// ---------------------------------------------------------------------------------------------
+
+/// Active transition phase for one building's height spring.
+@derive(Copy, Eq, Show)
+pub enum AnimKind {
+    Idle
+    Rising
+    Collapsing
+    Resizing
+}
+
+/// Per-building spring height and refactor burst highlight state.
+@derive(Copy, Show)
+pub struct BuildingAnim {
+    pub height: motion.Value
+    pub burst: motion.Value
+    pub live: bool
+    pub kind: AnimKind
+    pub last_rgb: strata.lens.Rgb
+    pub prev_lines: u64
+}
+
+priv fn BuildingAnim.empty() -> BuildingAnim {
+    BuildingAnim {
+        height: motion.rest(0.0),
+        burst: motion.rest(0.0),
+        live: false,
+        kind: .Idle,
+        last_rgb: strata.lens.Rgb.hex(strata.lens.BACKGROUND_RGB),
+        prev_lines: 0,
+    }
+}
+
+/// Dense per-`file_id` spring animator for building creation rise, deletion collapse,
+/// resize interpolation, and major refactor burst highlights.
+pub struct BuildingAnimator {
+    pub slots: Vec<BuildingAnim>
+    /// Monotonically bumped whenever `snap_to`, `retarget`, `trigger_burst`, or `step` changes state.
+    pub revision: u64
+    priv active: bool
+}
+
+/// Creates a resting animator sized for `file_count` files.
+pub fn BuildingAnimator.new(file_count: u64) -> BuildingAnimator {
+    BuildingAnimator {
+        slots: Vec.filled(file_count, BuildingAnim.empty()),
+        revision: 0,
+        active: false,
+    }
+}
+
+/// Whether any building height spring or refactor burst highlight is still in motion.
+pub fn BuildingAnimator.is_animating(anim: BuildingAnimator) -> bool {
+    anim.active
+}
+
+/// Current animated height of `file_id` (`0.0` when absent or out of range).
+pub fn BuildingAnimator.height_of(anim: BuildingAnimator, file_id: u32) -> f32 {
+    let ix = file_id.to_u64()
+    if ix < anim.slots.len() {
+        std.f32.max(anim.slots[ix].height.x, 0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Current refactor burst highlight intensity for `file_id`, in `[0.0, 1.0]`.
+pub fn BuildingAnimator.burst_of(anim: BuildingAnimator, file_id: u32) -> f32 {
+    let ix = file_id.to_u64()
+    if ix < anim.slots.len() {
+        std.f32.clamp(anim.slots[ix].burst.x, 0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Triggers a refactor burst highlight on `file_id` with initial `intensity` in `(0, 1]`.
+pub fn BuildingAnimator.trigger_burst(mut anim: BuildingAnimator, file_id: u32, intensity: f32) {
+    let ix = file_id.to_u64()
+    if ix >= anim.slots.len() {
+        return
+    }
+    let clamped = if std.f32.is_finite(intensity) { std.f32.clamp(intensity, 0.0, 1.0) } else { 0.0 }
+    if clamped <= BURST_SETTLE_EPS {
+        return
+    }
+    let slot = anim.slots[ix]
+    let next_x = std.f32.max(slot.burst.x, clamped)
+    slot.burst = motion.Value { x: next_x, v: 0.0, to: 0.0 }
+    anim.slots[ix] = slot
+    anim.active = true
+    anim.revision += 1
+}
+
+priv fn target_height_for(
+    lines: u64, bytes: u64, file_id: u32, complexity_factors: [f32], scale: f32,
+) -> f32 {
+    let ix = file_id.to_u64()
+    let factor = if ix < complexity_factors.len() {
+        complexity_factors[ix]
+    } else {
+        strata.complexity.MIN_HEIGHT_FACTOR
+    }
+    strata.complexity.building_height(lines, bytes, factor) * scale
+}
+
+priv fn color_for_entry(
+    paths: [str], entry: strata.FileEntry, commit_ix: u64, lens: strata.lens.LensKind, heat_decay: f32,
+) -> strata.lens.Rgb {
+    let fid = entry.file_id.to_u64()
+    let path = if fid < paths.len() { paths[fid] } else { "" }
+    strata.lens.lens_rgb(lens, path, entry.last_touched_commit, commit_ix, heat_decay)
+}
+
+/// Computes the refactor burst intensity in `[0.0, 1.0]` for one `FileChange`, or `0.0` if
+/// the edit is below the major-refactor threshold.
+pub fn refactor_burst_intensity(change: strata.FileChange, prev_lines: u64) -> f32 {
+    if change.kind == strata.ChangeKind.Delete {
+        return 0.0
+    }
+    let churn = change.lines_added + change.lines_deleted
+    let base_lines = std.num.max(prev_lines, std.num.max(change.lines, 1))
+    let ratio = (churn.to_f64() / base_lines.to_f64()).to_f32()
+    let is_major = churn >= REFACTOR_BURST_MIN_CHURN
+        || (churn >= REFACTOR_BURST_MIN_LINES && ratio >= REFACTOR_BURST_MIN_RATIO)
+    if !is_major {
+        return 0.0
+    }
+    // Scale smoothly from 0.45 at threshold up to 1.0 for large refactors (>= 200 lines churned).
+    let mag = std.f32.clamp(churn.to_f32() / 200.0, 0.0, 1.0)
+    std.f32.clamp(0.45 + 0.55 * std.f32.max(mag, std.f32.min(ratio, 1.0)), 0.0, 1.0)
+}
+
+/// Immediately places every building at its settled target height for `state` with no motion.
+pub fn BuildingAnimator.snap_to(
+    mut anim: BuildingAnimator,
+    state: strata.CommitState,
+    paths: [str],
+    complexity_factors: [f32],
+    height_scale: f32,
+    lens: strata.lens.LensKind,
+    heat_decay: f32,
+) {
+    let scale = if std.f32.is_finite(height_scale) && height_scale > 0.0 { height_scale } else { 1.0 }
+    for i in 0..anim.slots.len() {
+        anim.slots[i] = BuildingAnim.empty()
+    }
+    for e in state.entries {
+        let ix = e.file_id.to_u64()
+        if ix >= anim.slots.len() {
+            continue
+        }
+        let h = target_height_for(e.lines, e.bytes, e.file_id, complexity_factors, scale)
+        let rgb = color_for_entry(paths, e, state.commit_ix, lens, heat_decay)
+        anim.slots[ix] = BuildingAnim {
+            height: motion.rest(h),
+            burst: motion.rest(0.0),
+            live: true,
+            kind: .Idle,
+            last_rgb: rgb,
+            prev_lines: e.lines,
+        }
+    }
+    anim.active = false
+    anim.revision += 1
+}
+
+/// Retargets all buildings toward `state` with smooth spring transitions:
+/// - Newly created files rise from `0.0` using `RISE_SPRING`.
+/// - Deleted files collapse toward `0.0` using `COLLAPSE_SPRING`.
+/// - Modified live files interpolate toward their new complexity-aware height using `RESIZE_SPRING`.
+/// - Files with major churn in `changes` trigger a refactor burst highlight.
+///
+/// Returns whether any building is now animating.
+pub fn BuildingAnimator.retarget(
+    mut anim: BuildingAnimator,
+    state: strata.CommitState,
+    changes: [strata.FileChange],
+    paths: [str],
+    complexity_factors: [f32],
+    height_scale: f32,
+    lens: strata.lens.LensKind,
+    heat_decay: f32,
+) -> bool {
+    let scale = if std.f32.is_finite(height_scale) && height_scale > 0.0 { height_scale } else { 1.0 }
+    let any_moving = false
+
+    // Compute refactor bursts against pre-edit `slot.prev_lines` before overwriting it below.
+    for ch in changes {
+        let ix = ch.file_id.to_u64()
+        if ix >= anim.slots.len() {
+            continue
+        }
+        let intensity = refactor_burst_intensity(ch, anim.slots[ix].prev_lines)
+        if intensity > BURST_SETTLE_EPS {
+            let slot = anim.slots[ix]
+            let next_x = std.f32.max(slot.burst.x, intensity)
+            slot.burst = motion.Value { x: next_x, v: 0.0, to: 0.0 }
+            anim.slots[ix] = slot
+            any_moving = true
+        }
+    }
+
+    for i in 0..anim.slots.len() {
+        let fid = i.to_u32()
+        let slot = anim.slots[i]
+        match find_entry(state.entries, fid) {
+            .Some(eix) => {
+                let e = state.entries[eix]
+                let target = target_height_for(e.lines, e.bytes, fid, complexity_factors, scale)
+                let rgb = color_for_entry(paths, e, state.commit_ix, lens, heat_decay)
+                if !slot.live {
+                    // File creation: rise from ground (or current height if mid-collapse).
+                    let start_h = std.f32.max(slot.height.x, 0.0)
+                    slot.height = motion.Value { x: start_h, v: slot.height.v, to: target }
+                    slot.kind = .Rising
+                } else if std.f32.abs(slot.height.to - target) > HEIGHT_SETTLE_EPS {
+                    motion.retarget(mut slot.height, target)
+                    slot.kind = .Resizing
+                }
+                slot.live = true
+                slot.last_rgb = rgb
+                slot.prev_lines = e.lines
+            }
+            .None => {
+                if slot.live || slot.height.x > COLLAPSE_VISIBLE_EPS || motion.moving(slot.height) {
+                    motion.retarget(mut slot.height, 0.0)
+                    slot.kind = .Collapsing
+                } else {
+                    slot.height = motion.rest(0.0)
+                    slot.kind = .Idle
+                }
+                slot.live = false
+                slot.prev_lines = 0
+            }
+        }
+        if motion.moving(slot.height) || motion.moving(slot.burst) {
+            any_moving = true
+        }
+        anim.slots[i] = slot
+    }
+
+    anim.active = any_moving
+    anim.revision += 1
+    any_moving
+}
+
+/// Advances every active building height spring and refactor burst highlight by `dt` seconds.
+/// Returns whether any animation is still running.
+pub fn BuildingAnimator.step(mut anim: BuildingAnimator, dt: f32) -> bool {
+    if !anim.active || !(dt > 0.0) || !std.f32.is_finite(dt) {
+        return anim.active
+    }
+    let any_moving = false
+    for i in 0..anim.slots.len() {
+        let slot = anim.slots[i]
+        let h_moving = motion.moving(slot.height)
+        let b_moving = motion.moving(slot.burst)
+        if !h_moving && !b_moving {
+            continue
+        }
+        if h_moving {
+            let sp = match slot.kind {
+                .Rising => RISE_SPRING
+                .Collapsing => COLLAPSE_SPRING
+                .Resizing | .Idle => RESIZE_SPRING
+            }
+            let still = motion.advance(mut slot.height, sp, dt, HEIGHT_SETTLE_EPS)
+            if slot.height.x < 0.0 {
+                slot.height.x = 0.0
+                if slot.height.to == 0.0 && slot.height.v < 0.0 {
+                    slot.height.v = 0.0
+                }
+            }
+            if !still {
+                slot.kind = .Idle
+            } else {
+                any_moving = true
+            }
+        }
+        if b_moving {
+            let still_b = motion.advance(mut slot.burst, BURST_SPRING, dt, BURST_SETTLE_EPS)
+            if slot.burst.x < 0.0 {
+                slot.burst.x = 0.0
+            }
+            if still_b {
+                any_moving = true
+            }
+        }
+        anim.slots[i] = slot
+    }
+    anim.active = any_moving
+    anim.revision += 1
+    any_moving
+}
+
 /// Whether district `id` is `ancestor` or nested anywhere inside it.
 pub fn district_within(layout: strata.layout.CityLayout, id: u32, ancestor: u32) -> bool {
     let n = layout.districts.len()
@@ -384,6 +845,81 @@ priv fn collect_buildings(
         }
         buf.prisms.push(prism)
         buf.entry_ix.push(ix)
+    }
+}
+
+/// Fills `buf.prisms` (back to front) and `buf.entry_ix` using complexity-aware spring heights,
+/// including deleted buildings that are still mid-collapse (`entry_ix == ENTRY_ABSENT`).
+priv fn collect_buildings_animated(
+    mut buf: SceneBuffers,
+    layout: strata.layout.CityLayout,
+    state: strata.CommitState,
+    params: SceneParams,
+    complexity_factors: [f32],
+    anim: BuildingAnimator,
+) {
+    let scale = if std.f32.is_finite(params.height_scale) && params.height_scale > 0.0 { params.height_scale } else { 1.0 }
+    for k in 0..buf.order.len() {
+        let fid = buf.order[k]
+        let lix = fid.to_u64()
+        if lix >= layout.lots.len() {
+            continue
+        }
+        let lot = layout.lots[lix]
+        if lot_is_empty(lot) {
+            continue
+        }
+        match find_entry(state.entries, fid) {
+            .Some(ix) => {
+                let entry = state.entries[ix]
+                let h = if lix < anim.slots.len() {
+                    std.f32.max(anim.slots[lix].height.x, 0.0)
+                } else {
+                    target_height_for(entry.lines, entry.bytes, fid, complexity_factors, scale)
+                }
+                if h <= COLLAPSE_VISIBLE_EPS && lix < anim.slots.len() && anim.slots[lix].kind == AnimKind.Rising {
+                    // Keep newly rising buildings visible from their very first step.
+                    h = COLLAPSE_VISIBLE_EPS
+                }
+                let prism = strata.iso.Prism {
+                    file_id: fid,
+                    district_id: lot.district_id,
+                    x: lot.x,
+                    y: lot.y,
+                    w: lot.w,
+                    h: lot.h,
+                    height: h,
+                }
+                if prism_off_screen(params, prism) {
+                    continue
+                }
+                buf.prisms.push(prism)
+                buf.entry_ix.push(ix)
+            }
+            .None => {
+                if lix >= anim.slots.len() {
+                    continue
+                }
+                let h = anim.slots[lix].height.x
+                if h <= COLLAPSE_VISIBLE_EPS {
+                    continue
+                }
+                let prism = strata.iso.Prism {
+                    file_id: fid,
+                    district_id: lot.district_id,
+                    x: lot.x,
+                    y: lot.y,
+                    w: lot.w,
+                    h: lot.h,
+                    height: h,
+                }
+                if prism_off_screen(params, prism) {
+                    continue
+                }
+                buf.prisms.push(prism)
+                buf.entry_ix.push(ENTRY_ABSENT)
+            }
+        }
     }
 }
 

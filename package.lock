@@ -100,6 +100,16 @@ Lock {
       path: "pkg/syntax"
     }
     LockedDep {
+      name: "tree_sitter"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:896f847a881c3ff96039597d3688181df0efb1b017c81720759f49e58f60a14b"
+      path: "pkg/tree_sitter"
+      caps: [.Random]
+    }
+    LockedDep {
       name: "ui"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
