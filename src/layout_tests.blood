@@ -1,0 +1,488 @@
+namespace strata.layout
+
+// Tests for `src/layout.blood`: non-overlap, strict containment, determinism, coordinate
+// stability across commits, edge cases, and Strata's own repository.
+
+priv fn peak(lines: u64, bytes: u64) -> strata.FilePeak {
+    strata.FilePeak { lines, bytes }
+}
+
+/// Returns `true` iff two axis-aligned boxes have overlapping interior area.
+priv fn boxes_overlap_interior(
+    ax: f32, ay: f32, aw: f32, ah: f32,
+    bx: f32, by: f32, bw: f32, bh: f32,
+) -> bool {
+    let separated = ax + aw <= bx || bx + bw <= ax || ay + ah <= by || by + bh <= ay
+    !separated
+}
+
+/// Verifies every core layout invariant for a positive-dimension world:
+/// - `lots` indexed by `file_id`, `districts` indexed by `id` with root at `0`
+/// - positive finite sizes & weights on all lots and districts
+/// - every child district contained within its parent district and all within world bounds
+/// - every building lot strictly contained within its parent district
+/// - zero interior overlap between any two building lots
+/// - zero interior overlap between any two sibling districts
+priv fn assert_layout_invariants(layout: CityLayout, expected_files: u64) needs { std.test.Asserts } {
+    assert layout.world_w > 0.0
+    assert layout.world_h > 0.0
+    assert layout.lots.len() == expected_files
+    assert layout.districts.len() >= 1
+
+    // Root district invariants
+    let root = layout.districts[0]
+    assert root.id == 0
+    assert root.parent_id is .None
+    assert root.depth == 0
+    assert root.x == 0.0
+    assert root.y == 0.0
+    assert root.w == layout.world_w
+    assert root.h == layout.world_h
+
+    // District indexing, parent containment, world bounds, and positive extents
+    for i in 0..layout.districts.len() {
+        let d = layout.districts[i]
+        assert d.id == i.to_u32()
+        assert std.f32.is_finite(d.x) && std.f32.is_finite(d.y)
+        assert std.f32.is_finite(d.w) && std.f32.is_finite(d.h)
+        assert d.w > 0.0
+        assert d.h > 0.0
+        assert d.x >= 0.0
+        assert d.y >= 0.0
+        assert d.x + d.w <= layout.world_w
+        assert d.y + d.h <= layout.world_h
+
+        if d.parent_id is .Some(pid) {
+            assert pid.to_u64() < i
+            let p = layout.districts[pid.to_u64()]
+            assert d.depth == p.depth + 1
+            assert d.x >= p.x
+            assert d.y >= p.y
+            assert d.x + d.w <= p.x + p.w
+            assert d.y + d.h <= p.y + p.h
+        } else {
+            assert i == 0
+        }
+    }
+
+    // Sibling districts never overlap
+    for i in 1..layout.districts.len() {
+        let a = layout.districts[i]
+        for j in i + 1..layout.districts.len() {
+            let b = layout.districts[j]
+            if a.parent_id == b.parent_id {
+                assert !boxes_overlap_interior(a.x, a.y, a.w, a.h, b.x, b.y, b.w, b.h)
+            }
+        }
+    }
+
+    // Lot indexing, positive extents/weights, and strict containment inside parent district
+    for i in 0..layout.lots.len() {
+        let lot = layout.lots[i]
+        assert lot.file_id == i.to_u32()
+        assert std.f32.is_finite(lot.x) && std.f32.is_finite(lot.y)
+        assert std.f32.is_finite(lot.w) && std.f32.is_finite(lot.h)
+        assert std.f32.is_finite(lot.weight)
+        assert lot.w > 0.0
+        assert lot.h > 0.0
+        assert lot.weight >= MIN_FILE_WEIGHT
+        assert lot.district_id.to_u64() < layout.districts.len()
+
+        let parent = layout.districts[lot.district_id.to_u64()]
+        assert lot.x > parent.x
+        assert lot.y > parent.y
+        assert lot.x + lot.w < parent.x + parent.w
+        assert lot.y + lot.h < parent.y + parent.h
+
+        assert lot.x >= 0.0
+        assert lot.y >= 0.0
+        assert lot.x + lot.w <= layout.world_w
+        assert lot.y + lot.h <= layout.world_h
+
+        let .Some(found) = layout.lot_for(i.to_u32()) else {
+            assert false
+            return
+        }
+        assert found.file_id == lot.file_id
+        assert found.x == lot.x && found.y == lot.y
+    }
+
+    // All-pairs non-overlap across every building lot
+    for i in 0..layout.lots.len() {
+        let a = layout.lots[i]
+        for j in i + 1..layout.lots.len() {
+            let b = layout.lots[j]
+            assert !boxes_overlap_interior(a.x, a.y, a.w, a.h, b.x, b.y, b.w, b.h)
+        }
+    }
+}
+
+priv fn assert_layouts_identical(a: CityLayout, b: CityLayout) needs { std.test.Asserts } {
+    assert a.world_w == b.world_w
+    assert a.world_h == b.world_h
+    assert a.districts.len() == b.districts.len()
+    assert a.lots.len() == b.lots.len()
+    for i in 0..a.districts.len() {
+        let da = a.districts[i]
+        let db = b.districts[i]
+        assert da.id == db.id
+        assert da.parent_id == db.parent_id
+        assert da.depth == db.depth
+        assert da.name == db.name
+        assert da.path == db.path
+        assert da.x == db.x && da.y == db.y && da.w == db.w && da.h == db.h
+    }
+    for i in 0..a.lots.len() {
+        let la = a.lots[i]
+        let lb = b.lots[i]
+        assert la.file_id == lb.file_id
+        assert la.district_id == lb.district_id
+        assert la.x == lb.x && la.y == lb.y && la.w == lb.w && la.h == lb.h
+        assert la.weight == lb.weight
+    }
+}
+
+priv fn git_env(author: str, ts: str) -> Vec<str> needs { std.sys.Env } {
+    let path_v = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    [
+        "PATH=${path_v}",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_CONFIG_COUNT=2",
+        "GIT_CONFIG_KEY_0=gc.auto",
+        "GIT_CONFIG_VALUE_0=0",
+        "GIT_CONFIG_KEY_1=maintenance.auto",
+        "GIT_CONFIG_VALUE_1=false",
+        "GIT_AUTHOR_NAME=${author}",
+        "GIT_AUTHOR_EMAIL=dev@strata.test",
+        "GIT_COMMITTER_NAME=${author}",
+        "GIT_COMMITTER_EMAIL=dev@strata.test",
+        "GIT_AUTHOR_DATE=${ts}",
+        "GIT_COMMITTER_DATE=${ts}",
+    ]
+}
+
+priv fn run_git(
+    dir: str, words: Vec<str>, ts: str,
+) needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Env.var("GIT") ?? "git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    cmd.env = .Some(git_env("Ada", ts))
+    for w in words { std.sys.arg(mut cmd, w) }
+    let out = std.sys.Process.run_status(cmd)?
+    let ok = out.status is .Code(0)
+    if !ok { std.sys.Stdio.eprintln("git failed: ${out.stderr}") }
+    assert ok
+}
+
+priv fn write_repo_file(dir: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = std.path.join(dir, rel)
+    let parent = try { std.path.parent(p)? } catch { NotFound { .. } => dir.clone() }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write(p, std.bytes.of_str(text))?
+}
+
+test "empty file list produces root district and zero lots" {
+    let paths: Vec<str> = []
+    let peaks: Vec<strata.FilePeak> = []
+    let layout = build_layout_from_files(paths, peaks, 800.0, 600.0)
+    assert_layout_invariants(layout, 0)
+    assert layout.district_count() == 1
+    assert layout.lot_count() == 0
+    assert layout.lot_for(0) is .None
+    assert layout.district_for(0) is .Some(_)
+    assert layout.district_for(1) is .None
+}
+
+test "single root file lives in root district with strict containment" {
+    let paths = ["README.md"]
+    let peaks = [peak(42, 1200)]
+    let layout = build_layout_from_files(paths, peaks, 500.0, 400.0)
+    assert_layout_invariants(layout, 1)
+    assert layout.district_count() == 1
+    let .Some(lot) = layout.lot_for(0) else {
+        assert false
+        return
+    }
+    assert lot.district_id == 0
+    assert lot.weight >= MIN_FILE_WEIGHT
+}
+
+test "mixed root files and nested directories satisfy non-overlap, containment, and avenues" {
+    let paths = [
+        "README.md",
+        "package.blood",
+        "src/main.blood",
+        "src/layout.blood",
+        "src/iso.blood",
+        "src/ui/panel.blood",
+        "src/ui/timeline.blood",
+        "src/ui/theme.blood",
+        "docs/arch.md",
+        "docs/design.md",
+        "tests/e2e/smoke.blood",
+    ]
+    let peaks = [
+        peak(30, 900),
+        peak(20, 600),
+        peak(120, 3600),
+        peak(420, 14000),
+        peak(480, 15000),
+        peak(260, 8200),
+        peak(190, 6100),
+        peak(95, 2900),
+        peak(150, 4800),
+        peak(80, 2400),
+        peak(110, 3200),
+    ]
+    let layout = build_layout_from_files(paths, peaks, 1000.0, 1000.0)
+    assert_layout_invariants(layout, paths.len())
+
+    // Root files belong to district 0; nested files belong to their directory's district.
+    assert layout.lots[0].district_id == 0
+    assert layout.lots[1].district_id == 0
+    let d_src_main = layout.districts[layout.lots[2].district_id.to_u64()]
+    assert d_src_main.path == "src"
+    assert d_src_main.name == "src"
+    assert d_src_main.depth == 1
+    let d_ui = layout.districts[layout.lots[5].district_id.to_u64()]
+    assert d_ui.path == "src/ui"
+    assert d_ui.name == "ui"
+    assert d_ui.depth == 2
+    assert d_ui.parent_id == .Some(d_src_main.id)
+
+    // Larger file weight produces larger lot area within the same directory.
+    let small_root = layout.lots[1]
+    let bigger_root = layout.lots[0]
+    assert bigger_root.weight > small_root.weight
+    assert bigger_root.w * bigger_root.h > small_root.w * small_root.h
+}
+
+test "deeply nested directories keep positive area without collapsing" {
+    let paths = [
+        "a/b/c/d/e/f.blood",
+        "a/b/c/d/e/g.blood",
+        "a/b/sibling.blood",
+        "a/top.blood",
+    ]
+    let peaks = [
+        peak(50, 1500),
+        peak(100, 3000),
+        peak(80, 2200),
+        peak(20, 600),
+    ]
+    let layout = build_layout_from_files(paths, peaks, 400.0, 300.0)
+    assert_layout_invariants(layout, paths.len())
+
+    let deepest_dir = layout.districts[layout.lots[0].district_id.to_u64()]
+    assert deepest_dir.path == "a/b/c/d/e"
+    assert deepest_dir.depth == 5
+    assert layout.lots[0].w > 1.0
+    assert layout.lots[0].h > 1.0
+}
+
+test "binary and zero-line files get positive finite weights and valid lots" {
+    let paths = [
+        "assets/logo.png",
+        "assets/empty.bin",
+        "assets/huge.dat",
+        "src/tiny.txt",
+    ]
+    let peaks = [
+        peak(0, 16000),
+        peak(0, 0),
+        peak(0, 40000000),
+        peak(1, 5),
+    ]
+    let layout = build_layout_from_files(paths, peaks, 1000.0, 800.0)
+    assert_layout_invariants(layout, paths.len())
+
+    // 0-line binary files use byte fallback; 0-byte file floors at MIN_FILE_WEIGHT.
+    assert layout.lots[1].weight == MIN_FILE_WEIGHT
+    assert layout.lots[0].weight > layout.lots[1].weight
+    assert layout.lots[2].weight > layout.lots[0].weight
+}
+
+test "layout is 100% deterministic across repeated calls and tie-breaks deterministically" {
+    let paths = [
+        "dir_b/z.blood",
+        "dir_a/a.blood",
+        "dir_b/a.blood",
+        "dir_a/z.blood",
+        "root_b.md",
+        "root_a.md",
+    ]
+    // All equal weights to exercise path tie-breaking thoroughly.
+    let peaks = [
+        peak(100, 2000),
+        peak(100, 2000),
+        peak(100, 2000),
+        peak(100, 2000),
+        peak(100, 2000),
+        peak(100, 2000),
+    ]
+    let first = build_layout_from_files(paths, peaks, 900.0, 700.0)
+    let second = build_layout_from_files(paths, peaks, 900.0, 700.0)
+    assert_layout_invariants(first, paths.len())
+    assert_layouts_identical(first, second)
+}
+
+test "squarification produces compact aspect ratios across wide and tall worlds" {
+    // Classic 7-item weighted dataset (squared so sqrt-damped weights match 6, 6, 4, 3, 2, 2, 1).
+    let paths = ["a.blood", "b.blood", "c.blood", "d.blood", "e.blood", "f.blood", "g.blood"]
+    let peaks = [
+        peak(36, 1000),
+        peak(36, 1000),
+        peak(16, 500),
+        peak(9, 300),
+        peak(4, 150),
+        peak(4, 150),
+        peak(1, 40),
+    ]
+    let layout = build_layout_from_files(paths, peaks, 600.0, 400.0)
+    assert_layout_invariants(layout, paths.len())
+
+    // Every lot in the classic squarified layout should have a reasonable aspect ratio (< 3.0).
+    for lot in layout.lots {
+        let ratio = if lot.w >= lot.h { lot.w / lot.h } else { lot.h / lot.w }
+        assert ratio < 3.0
+    }
+
+    // Also verify extreme wide and tall canvases remain overlap-free and strictly contained.
+    let wide = build_layout_from_files(paths, peaks, 2000.0, 120.0)
+    assert_layout_invariants(wide, paths.len())
+    let tall = build_layout_from_files(paths, peaks, 120.0, 2000.0)
+    assert_layout_invariants(tall, paths.len())
+}
+
+test "many files across nested directories and tiny world stay overlap-free and positive" {
+    let paths: Vec<str> = []
+    let peaks: Vec<strata.FilePeak> = []
+    for d in 0..6 {
+        for f in 0..10 {
+            paths.push("pkg_${d}/mod_${f % 3}/file_${f}.blood")
+            peaks.push(peak((d + 1) * (f + 1) * 17, 500))
+        }
+    }
+    // Root files mixed in as well
+    for r in 0..5 {
+        paths.push("root_${r}.md")
+        peaks.push(peak((r + 1) * 25, 400))
+    }
+
+    let normal = build_layout_from_files(paths, peaks, 1000.0, 800.0)
+    assert_layout_invariants(normal, paths.len())
+
+    let small = build_layout_from_files(paths, peaks, 40.0, 30.0)
+    assert_layout_invariants(small, paths.len())
+}
+
+test "degenerate world sizes and short peaks slice preserve ID invariants without NaN" {
+    let paths = ["a.blood", "src/b.blood", "src/sub/c.blood"]
+    let short_peaks = [peak(25, 800)]
+
+    let layout = build_layout_from_files(paths, short_peaks, 500.0, 500.0)
+    assert_layout_invariants(layout, paths.len())
+    assert layout.lots[1].weight == MIN_FILE_WEIGHT
+    assert layout.lots[2].weight == MIN_FILE_WEIGHT
+
+    let zero_w = build_layout_from_files(paths, short_peaks, 0.0, 500.0)
+    assert zero_w.world_w == 0.0
+    assert zero_w.lots.len() == paths.len()
+    assert zero_w.districts.len() == 3
+    for i in 0..zero_w.lots.len() {
+        assert zero_w.lots[i].file_id == i.to_u32()
+        assert std.f32.is_finite(zero_w.lots[i].x) && std.f32.is_finite(zero_w.lots[i].w)
+    }
+
+    let nan_world = build_layout_from_files(paths, short_peaks, std.f32.NAN, -10.0)
+    assert nan_world.world_w == 0.0
+    assert nan_world.world_h == 0.0
+    assert nan_world.lots.len() == paths.len()
+}
+
+test "coordinates stay anchored across commits when files are added and deleted" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.with_prefix("strata_layout_stability_")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        let dir = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(dir)?
+        run_git(dir, ["init", "-q", "-b", "main"], "1700000000 +0000")?
+
+        // Commit 0: initial files
+        write_repo_file(dir, "README.md", "hello\nworld\n")?
+        write_repo_file(dir, "src/core.blood", "a\nb\nc\nd\n")?
+        run_git(dir, ["add", "-A"], "1700000060 +0000")?
+        run_git(dir, ["commit", "-q", "-m", "init"], "1700000060 +0000")?
+
+        // Commit 1: add new directory & files, grow src/core.blood
+        write_repo_file(dir, "src/core.blood", "a\nb\nc\nd\ne\nf\ng\nh\n")?
+        write_repo_file(dir, "src/ui/view.blood", "v1\nv2\nv3\n")?
+        write_repo_file(dir, "docs/guide.md", "doc1\ndoc2\n")?
+        run_git(dir, ["add", "-A"], "1700000120 +0000")?
+        run_git(dir, ["commit", "-q", "-m", "add ui and docs"], "1700000120 +0000")?
+
+        // Commit 2: delete src/ui/view.blood and README.md, add tools/bench.blood
+        run_git(dir, ["rm", "-q", "src/ui/view.blood", "README.md"], "1700000180 +0000")?
+        write_repo_file(dir, "tools/bench.blood", "b1\nb2\nb3\nb4\nb5\n")?
+        run_git(dir, ["add", "-A"], "1700000180 +0000")?
+        run_git(dir, ["commit", "-q", "-m", "delete and add"], "1700000180 +0000")?
+
+        // Commit 3: re-add README.md
+        write_repo_file(dir, "README.md", "hello again\n")?
+        run_git(dir, ["add", "-A"], "1700000240 +0000")?
+        run_git(dir, ["commit", "-q", "-m", "re-add readme"], "1700000240 +0000")?
+
+        let timeline = strata.Timeline.load(dir)?
+        assert timeline.len() == 4
+        let layout = build_layout(timeline, 1200.0, 900.0)
+        assert_layout_invariants(layout, timeline.file_count())
+
+        // Verify README.md is present at commit 0, absent at commit 2, and back at commit 3
+        // with the exact same file_id and lot coordinates.
+        let s0 = timeline.state_at(0)?
+        let s2 = timeline.state_at(2)?
+        let s3 = timeline.state_at(3)?
+        assert s0.len() == 2
+        assert s2.len() == 3
+        assert s3.len() == 4
+
+        // Record each live file's lot across all commits and assert coordinates never shift.
+        let seen_lot: Vec<Option<BuildingLot>> = Vec.filled(timeline.file_count(), .None)
+        for ix in 0..timeline.len() {
+            let state = timeline.state_at(ix)?
+            for entry in state.entries {
+                let .Some(lot) = layout.lot_for(entry.file_id) else {
+                    assert false
+                    return
+                }
+                if seen_lot[entry.file_id.to_u64()] is .Some(prev) {
+                    assert prev.district_id == lot.district_id
+                    assert prev.x == lot.x
+                    assert prev.y == lot.y
+                    assert prev.w == lot.w
+                    assert prev.h == lot.h
+                } else {
+                    seen_lot[entry.file_id.to_u64()] = .Some(lot)
+                }
+            }
+        }
+        // Every file observed in history appeared in at least one commit state.
+        for s in seen_lot {
+            assert s.is_some()
+        }
+    }
+}
+
+test "strata repository timeline produces valid deterministic union layout" {
+    provide { std.sys.SystemFs } {
+        let timeline = strata.Timeline.load(".")?
+        assert timeline.file_count() > 0
+        let a = build_layout(timeline, 1000.0, 1000.0)
+        let b = build_layout(timeline, 1000.0, 1000.0)
+        assert_layout_invariants(a, timeline.file_count())
+        assert_layouts_identical(a, b)
+    }
+}

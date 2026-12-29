@@ -1,0 +1,733 @@
+namespace strata.layout
+
+// Stable union-anchored nested squarified treemap & district layout.
+//
+// Builds a directory hierarchy from the union of all file paths observed across repository
+// history (`strata.Timeline`) and runs Bruls/Huizing/van Wijk squarified subdivision
+// recursively through every directory node, reserving district padding and sibling avenues.
+// Because the layout is computed once over the union of all `FileId`s, buildings never move
+// as commits are scrubbed forward and backward.
+
+/// Minimum positive layout weight assigned to any file.
+pub const MIN_FILE_WEIGHT: f32 = 1.0
+
+/// Upper cap on a single file's damped layout weight to keep f32 subdivision numerically well-conditioned.
+priv const MAX_FILE_WEIGHT: f64 = 1000000.0
+
+/// Bytes-per-line fallback divisor for binary or zero-line files.
+priv const BYTES_PER_FALLBACK_LINE: f64 = 40.0
+
+/// Inner padding inside a district box, expressed as a fraction of the shorter world axis,
+/// capped in world units and by a fraction of the district's own width/height.
+priv const ROOT_PAD_WORLD_FRAC: f64 = 0.012
+priv const MAX_ROOT_PAD: f64 = 8.0
+priv const MAX_PAD_FRAC: f64 = 0.08
+
+/// Half-width of the avenue separating sibling districts (full avenue is 2x).
+priv const HALF_AVENUE_WORLD_FRAC: f64 = 0.008
+priv const MAX_HALF_AVENUE: f64 = 5.0
+
+/// Half-width of the alley separating sibling building lots (full alley is 2x).
+priv const HALF_ALLEY_WORLD_FRAC: f64 = 0.003
+priv const MAX_HALF_ALLEY: f64 = 2.0
+
+/// Maximum fraction of a raw cell's span that an inset may consume on each side.
+priv const MAX_CELL_INSET_FRAC: f64 = 0.08
+
+/// Depth decay factor for padding and avenues so deeply nested districts remain spacious.
+priv const DEPTH_DECAY: f64 = 0.35
+
+/// Axis-aligned bounding box for one directory district on the ground plane.
+@derive(Show)
+pub struct DistrictBox {
+    /// Dense district index (`districts[id].id == id`); `0` is always the root district.
+    pub id: u32
+    /// Parent district index, or `.None` for the root district.
+    pub parent_id: Option<u32>
+    /// Nesting depth (`0` for the root district).
+    pub depth: u32
+    /// Directory basename (`"."` for the root district).
+    pub name: str
+    /// Normalized `"/"`-separated path from the repository root (`""` for the root district).
+    pub path: str
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// Axis-aligned ground-plane footprint reserved for one file across all commits.
+@derive(Copy, Show)
+pub struct BuildingLot {
+    /// Index into `Timeline.files` and `CityLayout.lots`.
+    pub file_id: u32
+    /// Index into `CityLayout.districts` of the immediately enclosing directory.
+    pub district_id: u32
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    /// Strictly positive, finite layout weight derived from `FilePeak`.
+    pub weight: f32
+}
+
+/// Complete union-anchored city layout over `[0, world_w] x [0, world_h]`.
+///
+/// - `districts` is indexed by `DistrictBox.id`, with root at `0` and every parent preceding
+///   all of its descendants.
+/// - `lots` is indexed by `BuildingLot.file_id` (`lots[i].file_id == i.to_u32()`) for O(1) lookup.
+@derive(Show)
+pub struct CityLayout {
+    pub world_w: f32
+    pub world_h: f32
+    pub districts: Vec<DistrictBox>
+    pub lots: Vec<BuildingLot>
+}
+
+/// Returns the `BuildingLot` for `file_id` in O(1), or `.None` if out of range.
+pub fn CityLayout.lot_for(layout: CityLayout, file_id: u32) -> Option<BuildingLot> {
+    let ix = file_id.to_u64()
+    if ix < layout.lots.len() {
+        .Some(layout.lots[ix])
+    } else {
+        .None
+    }
+}
+
+/// Returns a copy of the `DistrictBox` for `district_id` in O(1), or `.None` if out of range.
+pub fn CityLayout.district_for(layout: CityLayout, district_id: u32) -> Option<DistrictBox> {
+    let ix = district_id.to_u64()
+    if ix < layout.districts.len() {
+        .Some(clone_district(layout.districts[ix]))
+    } else {
+        .None
+    }
+}
+
+/// Number of districts in the layout (always at least 1 for the root district).
+pub fn CityLayout.district_count(layout: CityLayout) -> u64 {
+    layout.districts.len()
+}
+
+/// Number of building lots in the layout (matches `Timeline.file_count()`).
+pub fn CityLayout.lot_count(layout: CityLayout) -> u64 {
+    layout.lots.len()
+}
+
+/// Computes a strictly positive, finite layout weight from a file's historical peak size.
+///
+/// Uses peak line count when non-zero, falling back to `bytes / 40.0` for binary or zero-line
+/// files, floors at `1.0`, and applies `sqrt` damping so gigantic files do not crush tiny
+/// neighbors into sub-pixel slivers.
+pub fn file_weight(peak: strata.FilePeak) -> f32 {
+    let raw: f64 = if peak.lines > 0 {
+        peak.lines.to_f64()
+    } else if peak.bytes > 0 {
+        peak.bytes.to_f64() / BYTES_PER_FALLBACK_LINE
+    } else {
+        1.0
+    }
+    let clamped_raw = if std.f64.is_finite(raw) && raw > 1.0 { raw } else { 1.0 }
+    let damped = std.f64.sqrt(clamped_raw)
+    let bounded = std.f64.clamp(damped, 1.0, MAX_FILE_WEIGHT)
+    let w = bounded.to_f32()
+    if std.f32.is_finite(w) && w >= MIN_FILE_WEIGHT {
+        w
+    } else {
+        MIN_FILE_WEIGHT
+    }
+}
+
+/// Builds a union-anchored city layout from a loaded `strata.Timeline`.
+pub fn build_layout(timeline: strata.Timeline, world_w: f32, world_h: f32) -> CityLayout {
+    build_layout_from_files(timeline.files, timeline.peaks, world_w, world_h)
+}
+
+/// Builds a union-anchored city layout directly from parallel path and peak-size slices.
+///
+/// `lots` is always returned with length `paths.len()` and `lots[i].file_id == i.to_u32()`.
+/// If `peaks` is shorter than `paths`, missing peaks default to zero-sized files (weight `1.0`).
+pub fn build_layout_from_files(
+    paths: [str],
+    peaks: [strata.FilePeak],
+    world_w: f32,
+    world_h: f32,
+) -> CityLayout {
+    let safe_w = if std.f32.is_finite(world_w) && world_w > 0.0 { world_w } else { 0.0 }
+    let safe_h = if std.f32.is_finite(world_h) && world_h > 0.0 { world_h } else { 0.0 }
+
+    let nodes = build_dir_tree(paths, peaks)
+
+    let districts: Vec<DistrictBox> = Vec.with_capacity(nodes.len())
+    districts.push(DistrictBox {
+        id: 0,
+        parent_id: .None,
+        depth: 0,
+        name: ".",
+        path: "",
+        x: 0.0,
+        y: 0.0,
+        w: safe_w,
+        h: safe_h,
+    })
+
+    let empty_lot = BuildingLot {
+        file_id: 0,
+        district_id: 0,
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+        weight: MIN_FILE_WEIGHT,
+    }
+    let lots: Vec<BuildingLot> = Vec.filled(paths.len(), empty_lot)
+
+    if paths.len() == 0 {
+        return CityLayout { world_w: safe_w, world_h: safe_h, districts, lots }
+    }
+
+    if !(safe_w > 0.0) || !(safe_h > 0.0) {
+        emit_zero_dir(nodes, 0, 0, mut districts, mut lots)
+        return CityLayout { world_w: safe_w, world_h: safe_h, districts, lots }
+    }
+
+    let world_min = std.f64.min(safe_w.to_f64(), safe_h.to_f64())
+    layout_dir(nodes, 0, 0, 0.0, 0.0, safe_w, safe_h, world_min, mut districts, mut lots)
+
+    CityLayout { world_w: safe_w, world_h: safe_h, districts, lots }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Internal tree representation and squarified treemap engine
+// ---------------------------------------------------------------------------------------------
+
+priv struct FileItem {
+    priv file_id: u32
+    priv sort_path: str
+    priv weight: f64
+    priv weight_f32: f32
+}
+
+priv struct DirNode {
+    priv name: str
+    priv path: str
+    priv depth: u32
+    priv child_dirs: Vec<u32>
+    priv files: Vec<FileItem>
+    priv total_weight: f64
+}
+
+priv struct LayoutItem {
+    priv is_dir: bool
+    priv ref_id: u32
+    priv sort_path: str
+    priv weight: f64
+    priv weight_f32: f32
+}
+
+@derive(Copy)
+priv struct Rect64 {
+    priv x0: f64
+    priv y0: f64
+    priv x1: f64
+    priv y1: f64
+}
+
+priv fn clone_district(d: DistrictBox) -> DistrictBox {
+    DistrictBox {
+        id: d.id,
+        parent_id: d.parent_id,
+        depth: d.depth,
+        name: d.name.clone(),
+        path: d.path.clone(),
+        x: d.x,
+        y: d.y,
+        w: d.w,
+        h: d.h,
+    }
+}
+
+/// Splits a `"/"`-separated path into normalized segments, skipping empty and `"."` segments.
+priv fn split_path_segments(path: str) -> Vec<str> {
+    let raw = path.split("/")
+    let out: Vec<str> = []
+    for seg in raw {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        out.push(seg.clone())
+    }
+    out
+}
+
+/// Builds the directory hierarchy with node `0` as root and computes bottom-up subtree weights.
+priv fn build_dir_tree(paths: [str], peaks: [strata.FilePeak]) -> Vec<DirNode> {
+    let nodes: Vec<DirNode> = []
+    nodes.push(DirNode {
+        name: ".",
+        path: "",
+        depth: 0,
+        child_dirs: [],
+        files: [],
+        total_weight: 0.0,
+    })
+    let dir_ids: Map<str, u32> = Map.new()
+    dir_ids.insert("", 0)
+
+    let zero_peak = strata.FilePeak { lines: 0, bytes: 0 }
+    for i in 0..paths.len() {
+        let peak = if i < peaks.len() { peaks[i] } else { zero_peak }
+        let w_f32 = file_weight(peak)
+        let w_f64 = w_f32.to_f64()
+
+        let segs = split_path_segments(paths[i])
+        let cur_dir: u32 = 0
+        let cur_path = ""
+        if segs.len() > 1 {
+            let dir_count = segs.len() - 1
+            for d in 0..dir_count {
+                let seg = segs[d]
+                let next_path = if cur_path.is_empty() {
+                    seg.clone()
+                } else {
+                    "${cur_path}/${seg}"
+                }
+                if dir_ids.get_cloned(next_path) is .Some(existing) {
+                    cur_dir = existing
+                } else {
+                    let new_id = nodes.len().to_u32()
+                    nodes.push(DirNode {
+                        name: seg.clone(),
+                        path: next_path.clone(),
+                        depth: (d + 1).to_u32(),
+                        child_dirs: [],
+                        files: [],
+                        total_weight: 0.0,
+                    })
+                    nodes[cur_dir.to_u64()].child_dirs.push(new_id)
+                    dir_ids.insert(next_path.clone(), new_id)
+                    cur_dir = new_id
+                }
+                cur_path = next_path
+            }
+        }
+
+        let sort_path = if segs.len() == 0 {
+            paths[i].clone()
+        } else if cur_path.is_empty() {
+            segs[0].clone()
+        } else {
+            "${cur_path}/${segs[segs.len() - 1]}"
+        }
+        nodes[cur_dir.to_u64()].files.push(FileItem {
+            file_id: i.to_u32(),
+            sort_path,
+            weight: w_f64,
+            weight_f32: w_f32,
+        })
+    }
+
+    // Because children are always appended after their parent, reverse order is topological.
+    let n = nodes.len()
+    for k in 0..n {
+        let idx = n - 1 - k
+        let sum: f64 = 0.0
+        for f in nodes[idx].files {
+            sum += f.weight
+        }
+        for child_id in nodes[idx].child_dirs {
+            sum += nodes[child_id.to_u64()].total_weight
+        }
+        nodes[idx].total_weight = sum
+    }
+
+    nodes
+}
+
+priv fn cmp_u32(a: u32, b: u32) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Deterministic total order for sibling items:
+/// 1. Weight descending
+/// 2. Normalized path ascending
+/// 3. Directories before files
+/// 4. Reference ID ascending
+priv fn compare_layout_items(a: LayoutItem, b: LayoutItem) -> Ordering {
+    if a.weight > b.weight {
+        return .Less
+    }
+    if a.weight < b.weight {
+        return .Greater
+    }
+    let path_ord = std.text.cmp(a.sort_path, b.sort_path)
+    if !(path_ord is .Equal) {
+        return path_ord
+    }
+    if a.is_dir && !b.is_dir {
+        return .Less
+    }
+    if !a.is_dir && b.is_dir {
+        return .Greater
+    }
+    cmp_u32(a.ref_id, b.ref_id)
+}
+
+priv fn collect_sorted_items(nodes: [DirNode], node_idx: u32) -> Vec<LayoutItem> {
+    let dir_count = nodes[node_idx.to_u64()].child_dirs.len()
+    let file_count = nodes[node_idx.to_u64()].files.len()
+    let items: Vec<LayoutItem> = Vec.with_capacity(dir_count + file_count)
+    for child_id in nodes[node_idx.to_u64()].child_dirs {
+        let c = child_id.to_u64()
+        items.push(LayoutItem {
+            is_dir: true,
+            ref_id: child_id,
+            sort_path: nodes[c].path.clone(),
+            weight: nodes[c].total_weight,
+            weight_f32: 0.0,
+        })
+    }
+    for f in nodes[node_idx.to_u64()].files {
+        items.push(LayoutItem {
+            is_dir: false,
+            ref_id: f.file_id,
+            sort_path: f.sort_path.clone(),
+            weight: f.weight,
+            weight_f32: f.weight_f32,
+        })
+    }
+    items.sort_by { a, b => compare_layout_items(a, b) }
+    items
+}
+
+/// Degenerate-world fallback (when `world_w == 0.0 || world_h == 0.0`) preserving ID invariants.
+priv fn emit_zero_dir(
+    nodes: [DirNode],
+    node_idx: u32,
+    out_district_id: u32,
+    mut districts: Vec<DistrictBox>,
+    mut lots: Vec<BuildingLot>,
+) {
+    let items = collect_sorted_items(nodes, node_idx)
+    for item in items {
+        if item.is_dir {
+            let child_out_id = districts.len().to_u32()
+            let c = item.ref_id.to_u64()
+            districts.push(DistrictBox {
+                id: child_out_id,
+                parent_id: .Some(out_district_id),
+                depth: nodes[c].depth,
+                name: nodes[c].name.clone(),
+                path: nodes[c].path.clone(),
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            })
+            emit_zero_dir(nodes, item.ref_id, child_out_id, mut districts, mut lots)
+        } else {
+            lots[item.ref_id.to_u64()] = BuildingLot {
+                file_id: item.ref_id,
+                district_id: out_district_id,
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+                weight: item.weight_f32,
+            }
+        }
+    }
+}
+
+/// Smallest `f32` strictly greater than `x` (for finite `x >= 0.0`).
+priv fn next_up_f32(x: f32) -> f32 {
+    if !(x >= 0.0) || !std.f32.is_finite(x) {
+        return x
+    }
+    if x == 0.0 {
+        return std.f32.from_bits(1)
+    }
+    std.f32.from_bits(x.to_bits() + 1)
+}
+
+/// Largest `f32` strictly less than `x` (for finite `x > 0.0`).
+priv fn next_down_f32(x: f32) -> f32 {
+    if !(x > 0.0) || !std.f32.is_finite(x) {
+        return x
+    }
+    std.f32.from_bits(x.to_bits() - 1)
+}
+
+/// Computes the padded inner content interval inside a parent `f32` span `[p0, p0 + pw]`,
+/// preferring strict `f32` containment (`lo.to_f32() > p0` and `hi.to_f32() < p0 + pw`)
+/// whenever enough precision exists.
+priv fn padded_inner_interval(p0: f32, pw: f32, desired_pad: f64) -> (f64, f64) {
+    let p1 = p0 + pw
+    let lo_base = p0.to_f64()
+    let hi_base = p1.to_f64()
+    let span = hi_base - lo_base
+    let pad = std.f64.min(desired_pad, span * MAX_PAD_FRAC)
+    let ix0 = lo_base + pad
+    let ix1 = hi_base - pad
+
+    let strict_lo = next_up_f32(p0)
+    let strict_hi = next_down_f32(p1)
+    if strict_lo < strict_hi {
+        if ix0.to_f32() <= p0 {
+            ix0 = strict_lo.to_f64()
+        }
+        if ix1.to_f32() >= p1 {
+            ix1 = strict_hi.to_f64()
+        }
+    }
+    if !(ix1 > ix0) {
+        return (lo_base, hi_base)
+    }
+    (ix0, ix1)
+}
+
+/// Converts an `f64` cell interval `[lo, hi]` with symmetric `inset` into `(x, w)` in `f32`
+/// such that `lo.to_f32() <= x` and `x + w <= hi.to_f32()` hold in exact `f32` arithmetic.
+priv fn fit_f32_interval(lo: f64, hi: f64, inset: f64) -> (f32, f32) {
+    let bound_lo = lo.to_f32()
+    let bound_hi = hi.to_f32()
+    if !(bound_hi > bound_lo) {
+        return (bound_lo, 0.0)
+    }
+    let span = hi - lo
+    let eff_inset = std.f64.min(std.f64.max(inset, 0.0), span * MAX_CELL_INSET_FRAC)
+    let x0 = (lo + eff_inset).to_f32()
+    let x1 = (hi - eff_inset).to_f32()
+    if x0 < bound_lo {
+        x0 = bound_lo
+    }
+    if x1 > bound_hi {
+        x1 = bound_hi
+    }
+    if !(x1 > x0) {
+        x0 = bound_lo
+        x1 = bound_hi
+    }
+    let w = x1 - x0
+    while x0 + w > bound_hi && w > 0.0 {
+        let bits = w.to_bits()
+        if bits == 0 {
+            w = 0.0
+            break
+        }
+        w = std.f32.from_bits(bits - 1)
+    }
+    (x0, w)
+}
+
+/// Worst aspect ratio among items in a squarified treemap strip (Bruls/Huizing/van Wijk).
+priv fn worst_aspect(
+    row_weight: f64,
+    w_min: f64,
+    w_max: f64,
+    short_side: f64,
+    scale: f64,
+) -> f64 {
+    if !(row_weight > 0.0) || !(w_min > 0.0) || !(short_side > 0.0) || !(scale > 0.0) {
+        return std.f64.INFINITY
+    }
+    let s = row_weight * scale
+    let s2 = s * s
+    let side2 = short_side * short_side
+    let a_max = w_max * scale
+    let a_min = w_min * scale
+    let r1 = (side2 * a_max) / s2
+    let r2 = s2 / (side2 * a_min)
+    std.f64.max(r1, r2)
+}
+
+/// Partitions `[rx0, rx1] x [ry0, ry1]` into exact, edge-sharing, non-overlapping `Rect64` cells
+/// matching the sorted `items` (descending weight) via Bruls/Huizing/van Wijk squarification.
+priv fn squarify_cells(
+    items: [LayoutItem],
+    init_x0: f64,
+    init_y0: f64,
+    init_x1: f64,
+    init_y1: f64,
+) -> Vec<Rect64> {
+    let n = items.len()
+    let cells: Vec<Rect64> = Vec.with_capacity(n)
+    if n == 0 {
+        return cells
+    }
+
+    // Suffix weight sums avoid subtraction drift when large weights precede small ones.
+    let suffix: Vec<f64> = Vec.filled(n + 1, 0.0)
+    for k in 0..n {
+        let idx = n - 1 - k
+        suffix[idx] = suffix[idx + 1] + items[idx].weight
+    }
+
+    let rx0 = init_x0
+    let ry0 = init_y0
+    let rx1 = init_x1
+    let ry1 = init_y1
+
+    let start: u64 = 0
+    while start < n {
+        let rw = rx1 - rx0
+        let rh = ry1 - ry0
+        let rem_weight = suffix[start]
+        let rem_area = rw * rh
+        let scale = if rem_weight > 0.0 { rem_area / rem_weight } else { 0.0 }
+        let short_side = std.f64.min(rw, rh)
+
+        let row_weight = items[start].weight
+        let row_min = row_weight
+        let row_max = row_weight
+        let end = start + 1
+        let cur_worst = worst_aspect(row_weight, row_min, row_max, short_side, scale)
+
+        while end < n {
+            let next_w = items[end].weight
+            let cand_sum = row_weight + next_w
+            let cand_min = std.f64.min(row_min, next_w)
+            let cand_max = std.f64.max(row_max, next_w)
+            let cand_worst = worst_aspect(cand_sum, cand_min, cand_max, short_side, scale)
+            if cand_worst <= cur_worst {
+                row_weight = cand_sum
+                row_min = cand_min
+                row_max = cand_max
+                cur_worst = cand_worst
+                end += 1
+            } else {
+                break
+            }
+        }
+
+        let is_last_strip = end == n
+        let frac = if rem_weight > 0.0 { row_weight / rem_weight } else { 1.0 }
+
+        if rw >= rh {
+            // Wide remaining box: place a vertical strip on the left edge.
+            let split_x = if is_last_strip {
+                rx1
+            } else {
+                let s = rx0 + rw * frac
+                if s > rx0 && s < rx1 { s } else { rx0 + rw * 0.5 }
+            }
+            let cur_y = ry0
+            let acc: f64 = 0.0
+            for i in start..end {
+                acc += items[i].weight
+                let next_y = if i + 1 == end {
+                    ry1
+                } else {
+                    let ny = ry0 + rh * (acc / row_weight)
+                    if ny > cur_y && ny < ry1 { ny } else { cur_y + (ry1 - cur_y) * 0.5 }
+                }
+                cells.push(Rect64 { x0: rx0, y0: cur_y, x1: split_x, y1: next_y })
+                cur_y = next_y
+            }
+            rx0 = split_x
+        } else {
+            // Tall remaining box: place a horizontal strip on the top edge.
+            let split_y = if is_last_strip {
+                ry1
+            } else {
+                let s = ry0 + rh * frac
+                if s > ry0 && s < ry1 { s } else { ry0 + rh * 0.5 }
+            }
+            let cur_x = rx0
+            let acc: f64 = 0.0
+            for i in start..end {
+                acc += items[i].weight
+                let next_x = if i + 1 == end {
+                    rx1
+                } else {
+                    let nx = rx0 + rw * (acc / row_weight)
+                    if nx > cur_x && nx < rx1 { nx } else { cur_x + (rx1 - cur_x) * 0.5 }
+                }
+                cells.push(Rect64 { x0: cur_x, y0: ry0, x1: next_x, y1: split_y })
+                cur_x = next_x
+            }
+            ry0 = split_y
+        }
+
+        start = end
+    }
+
+    cells
+}
+
+/// Recursively lays out one directory node inside its assigned `f32` bounding box.
+priv fn layout_dir(
+    nodes: [DirNode],
+    node_idx: u32,
+    out_district_id: u32,
+    box_x: f32,
+    box_y: f32,
+    box_w: f32,
+    box_h: f32,
+    world_min: f64,
+    mut districts: Vec<DistrictBox>,
+    mut lots: Vec<BuildingLot>,
+) {
+    let items = collect_sorted_items(nodes, node_idx)
+    if items.len() == 0 {
+        return
+    }
+
+    let depth_f = nodes[node_idx.to_u64()].depth.to_f64()
+    let decay = 1.0 + depth_f * DEPTH_DECAY
+    let desired_pad = std.f64.min(world_min * ROOT_PAD_WORLD_FRAC, MAX_ROOT_PAD) / decay
+    let (ix0, ix1) = padded_inner_interval(box_x, box_w, desired_pad)
+    let (iy0, iy1) = padded_inner_interval(box_y, box_h, desired_pad)
+
+    let cells = squarify_cells(items, ix0, iy0, ix1, iy1)
+    let has_siblings = items.len() > 1
+    let dir_half_avenue = std.f64.min(world_min * HALF_AVENUE_WORLD_FRAC, MAX_HALF_AVENUE) / decay
+    let lot_half_alley = std.f64.min(world_min * HALF_ALLEY_WORLD_FRAC, MAX_HALF_ALLEY)
+
+    for k in 0..items.len() {
+        let item = items[k]
+        let cell = cells[k]
+        let inset = if !has_siblings {
+            0.0
+        } else if item.is_dir {
+            dir_half_avenue
+        } else {
+            lot_half_alley
+        }
+        let (fx, fw) = fit_f32_interval(cell.x0, cell.x1, inset)
+        let (fy, fh) = fit_f32_interval(cell.y0, cell.y1, inset)
+
+        if item.is_dir {
+            let child_out_id = districts.len().to_u32()
+            let c = item.ref_id.to_u64()
+            districts.push(DistrictBox {
+                id: child_out_id,
+                parent_id: .Some(out_district_id),
+                depth: nodes[c].depth,
+                name: nodes[c].name.clone(),
+                path: nodes[c].path.clone(),
+                x: fx,
+                y: fy,
+                w: fw,
+                h: fh,
+            })
+            layout_dir(nodes, item.ref_id, child_out_id, fx, fy, fw, fh, world_min, mut districts, mut lots)
+        } else {
+            lots[item.ref_id.to_u64()] = BuildingLot {
+                file_id: item.ref_id,
+                district_id: out_district_id,
+                x: fx,
+                y: fy,
+                w: fw,
+                h: fh,
+                weight: item.weight_f32,
+            }
+        }
+    }
+}
