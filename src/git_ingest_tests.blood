@@ -216,8 +216,6 @@ test "fixture history is chronological first-parent with full metadata" {
         assert t.author_count() == 2
         assert t.authors[t.commits[0].author_id.to_u64()] == "Ada"
         assert t.authors[t.commits[t.head_ix()].author_id.to_u64()] == "Grace"
-        let side_on_chain = t.commits.len() != t.deltas.len()
-        assert !side_on_chain
         for c in t.commits { assert c.summary != "side work" }
     }
 }

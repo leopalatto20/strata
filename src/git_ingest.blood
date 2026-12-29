@@ -362,7 +362,15 @@ priv fn blob_facts(
     if b.facts.get_cloned(oid) is .Some(f) { return f }
     let f = match read_blob_bounded(mut store, oid)? {
         .Some(data) => BlobFacts { lines: count_lines(data.view_of()), bytes: data.len() },
-        .None => BlobFacts { lines: 0, bytes: store.read_header(oid)?.size },
+        .None => {
+            let bytes = try {
+                store.read_header(oid)?.size
+            } catch {
+                git.Error.ObjectTooLarge { size } => size,
+                _ => ?,
+            }
+            BlobFacts { lines: 0, bytes }
+        }
     }
     b.facts.insert(oid, f)
     f
