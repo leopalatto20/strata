@@ -1,0 +1,20 @@
+namespace strata
+
+test "resolve_repo_path defaults to current directory when no args" {
+    let args: Vec<str> = []
+    assert resolve_repo_path(args) == "."
+}
+
+test "resolve_repo_path defaults to current directory on empty arg" {
+    let args = [""]
+    assert resolve_repo_path(args) == "."
+}
+
+test "resolve_repo_path uses first argument" {
+    let args = ["/tmp/example-repo", "--extra"]
+    assert resolve_repo_path(args) == "/tmp/example-repo"
+}
+
+test "run_app stub returns zero" {
+    assert run_app(".") == 0
+}
