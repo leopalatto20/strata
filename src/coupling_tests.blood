@@ -245,3 +245,56 @@ test "CouplingGraph builds cleanly from the Strata repository timeline" {
         }
     }
 }
+
+test "off-screen arcs and invalid camera or viewport are culled" {
+    let deltas = [
+        mk_delta(0, [0u32, 1u32, 2u32]),
+        mk_delta(1, [0u32, 1u32]),
+    ]
+    let g = CouplingGraph.from_deltas(3, deltas, CouplingConfig.default())
+    let (layout, state) = mk_layout_and_state(3, [true, true, true])
+
+    let offscreen_cam = strata.iso.Camera.new(100000.0, 100000.0, 1.0)
+    assert build_neighbor_arcs(g, 0, layout, state, offscreen_cam, 1280.0, 720.0, 10).is_empty()
+
+    let zero_zoom = strata.iso.Camera.new(0.0, 0.0, 0.0)
+    assert build_arc(0, 1, 2, 1.0, layout, state, zero_zoom, 1280.0, 720.0) is .None
+    let valid_cam = strata.iso.Camera.new(0.0, 0.0, 1.0)
+    assert build_arc(0, 1, 2, 1.0, layout, state, valid_cam, 0.0, 720.0) is .None
+    assert build_arc(0, 1, 2, 1.0, layout, state, valid_cam, 1280.0, 0.0) is .None
+}
+
+test "top_pairs_for_commit skips bulk commits exceeding max_commit_files" {
+    let deltas = [
+        mk_delta(0, [0u32, 1u32]),
+        mk_delta(1, [1u32, 2u32]),
+    ]
+    let cfg = CouplingConfig { max_commit_files: 2, min_weight: 1 }
+    let g = CouplingGraph.from_deltas(4, deltas, cfg)
+
+    let bulk = mk_delta(2, [0u32, 1u32, 2u32])
+    assert g.top_pairs_for_commit(bulk, 10).is_empty()
+}
+
+test "build_active_arcs finds weaker live pairs past more than cap*2 dead stronger pairs" {
+    provide { std.sys.SystemFs } {
+        // 6 dead files (0..6) form C(6,2) = 15 stronger pairs (weight 3), while files 6 & 7
+        // form a weaker live pair (weight 1). With cap = 2, 15 > cap * 2 = 4.
+        let deltas = [
+            mk_delta(0, [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]),
+            mk_delta(1, [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]),
+            mk_delta(2, [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]),
+            mk_delta(3, [6u32, 7u32]),
+        ]
+        let g = CouplingGraph.from_deltas(8, deltas, CouplingConfig.default())
+        let live_mask = [false, false, false, false, false, false, true, true]
+        let (layout, raw_state) = mk_layout_and_state(8, live_mask)
+        let cam = strata.iso.Camera.new(0.0, 0.0, 1.0)
+
+        let t = strata.Timeline.load(".")?
+        let state = strata.CommitState { commit_ix: t.deltas.len(), entries: raw_state.entries }
+        let arcs = build_active_arcs(g, t, layout, state, cam, 1280.0, 720.0, .None, true, 2)
+        assert arcs.len() == 1
+        assert arcs[0].from_file == 6 && arcs[0].to_file == 7 && arcs[0].weight == 1
+    }
+}
