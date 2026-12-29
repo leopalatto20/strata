@@ -107,7 +107,7 @@ pub fn Camera.zoom_at(
     min_zoom: f32,
     max_zoom: f32
 ) {
-    if cam.zoom <= 0.0 || factor <= 0.0 {
+    if !(cam.zoom > 0.0) || !(factor > 0.0) {
         return
     }
     let raw_lo = std.f32.min(min_zoom, max_zoom)
@@ -195,7 +195,7 @@ pub fn unproject_ground(
     sx: f32,
     sy: f32
 ) -> Vec2 {
-    if cam.zoom <= 0.0 {
+    if !(cam.zoom > 0.0) {
         return Vec2 { x: 0.0, y: 0.0 }
     }
     let iso_x = (sx - viewport_w * 0.5 - cam.pan_x) / cam.zoom
@@ -273,19 +273,22 @@ pub fn compare_prism_depth(a: Prism, b: Prism) -> Ordering {
     cmp_u32(a.file_id, b.file_id)
 }
 
-priv fn compare_district_depth(a: DistrictPad, b: DistrictPad) -> Ordering {
-    let c0 = cmp_f32(district_depth_key(a), district_depth_key(b))
-    if !(c0 is .Equal) {
-        return c0
+/// Returns `true` if `a` is strictly in front of `b` in isometric view.
+///
+/// Uses separating-axis occlusion for disjoint ground footprints (`a` is behind `b`
+/// if `a.x + a.w <= b.x` or `a.y + a.h <= b.y`), falling back to `compare_prism_depth`
+/// only when ground footprints overlap.
+priv fn prism_is_in_front(a: Prism, b: Prism) -> bool {
+    if a.x + a.w <= b.x || a.y + a.h <= b.y {
+        return false
     }
-    let c1 = cmp_f32(depth_key(a.x + a.w, a.y + a.h), depth_key(b.x + b.w, b.y + b.h))
-    if !(c1 is .Equal) {
-        return c1
+    if b.x + b.w <= a.x || b.y + b.h <= a.y {
+        return true
     }
-    cmp_u32(a.district_id, b.district_id)
+    compare_prism_depth(a, b) is .Greater
 }
 
-/// Sorts a slice of `Prism`s in place into back-to-front painter's order (consistent with `hit_test`).
+/// Sorts a slice of `Prism`s in place into back-to-front painter's order by `compare_prism_depth`.
 pub fn sort_prisms_back_to_front(mut prisms: [Prism]) {
     prisms.sort_by { a, b => compare_prism_depth(a, b) }
 }
@@ -385,7 +388,7 @@ pub fn hit_prism_face(
     sy: f32,
     prism: Prism
 ) -> Option<PrismFace> {
-    if cam.zoom <= 0.0 || prism.w <= 0.0 || prism.h <= 0.0 || prism.height < 0.0 {
+    if !(cam.zoom > 0.0) || prism.w <= 0.0 || prism.h <= 0.0 || prism.height < 0.0 {
         return .None
     }
     let pt = Vec2 { x: sx, y: sy }
@@ -414,9 +417,9 @@ pub fn hit_prism(
     hit_prism_face(cam, viewport_w, viewport_h, sx, sy, prism).is_some()
 }
 
-/// Hit-tests screen coordinates `(sx, sy)` against building `prisms` (front-to-back by
-/// `compare_prism_depth`, highest depth key first) and falls back to ground-plane
-/// `districts` if no building was hit.
+/// Hit-tests screen coordinates `(sx, sy)` against building `prisms` (picking the
+/// front-most hit via separating-axis occlusion) and falls back to the innermost
+/// (smallest area) containing ground-plane district pad if no building was hit.
 pub fn hit_test(
     cam: Camera,
     viewport_w: f32,
@@ -426,14 +429,14 @@ pub fn hit_test(
     prisms: [Prism],
     districts: [DistrictPad]
 ) -> Option<HitTarget> {
-    if cam.zoom <= 0.0 {
+    if !(cam.zoom > 0.0) {
         return .None
     }
 
     let best_prism: Option<Prism> = .None
     for prism in prisms {
         if best_prism is .Some(cur) {
-            if !(compare_prism_depth(prism, cur) is .Greater) {
+            if !prism_is_in_front(prism, cur) {
                 continue
             }
         }
@@ -447,18 +450,21 @@ pub fn hit_test(
 
     let ground = unproject_ground(cam, viewport_w, viewport_h, sx, sy)
     let best_district: Option<DistrictPad> = .None
+    let best_area: f32 = 0.0
     for pad in districts {
         if pad.w <= 0.0 || pad.h <= 0.0 {
             continue
         }
-        if best_district is .Some(cur) {
-            if !(compare_district_depth(pad, cur) is .Greater) {
-                continue
-            }
-        }
         if ground.x >= pad.x && ground.x <= pad.x + pad.w
             && ground.y >= pad.y && ground.y <= pad.y + pad.h {
+            let area = pad.w * pad.h
+            if best_district is .Some(cur) {
+                if area > best_area || (area == best_area && pad.district_id >= cur.district_id) {
+                    continue
+                }
+            }
             best_district = .Some(pad)
+            best_area = area
         }
     }
     if best_district is .Some(hit) {

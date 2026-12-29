@@ -362,3 +362,26 @@ test "three overlapping prisms in diagonal stack pick front over mid over back" 
     assert hit_test(cam, vw, vh, mid_top.x, mid_top.y, prisms, districts) == .Some(.Building(2))
     assert hit_test(cam, vw, vh, back_top.x, back_top.y, prisms, districts) == .Some(.Building(1))
 }
+
+test "unequal footprint prisms pick front prism by separating axis over center depth key" {
+    let cam = Camera.new(0.0, 0.0, 20.0)
+    let vw: f32 = 1000.0
+    let vh: f32 = 800.0
+
+    // Prism A has larger center depth key (5.5) than B (5.0), but A.y + A.h <= B.y so B is in front.
+    let rear_wide = Prism { file_id: 1, district_id: 1, x: 0.0, y: 0.0, w: 10.0, h: 1.0, height: 10.0 }
+    let front_small = Prism { file_id: 2, district_id: 1, x: 2.0, y: 2.0, w: 1.0, h: 1.0, height: 20.0 }
+    let districts: Vec<DistrictPad> = []
+
+    // Pick a point on B's right face that also overlaps A's silhouette
+    let b_faces = project_prism_faces(cam, vw, vh, front_small)
+    let probe = Vec2.new(
+        (b_faces.left.c.x + b_faces.right.c.x) * 0.5,
+        (b_faces.left.a.y + b_faces.left.d.y) * 0.5
+    )
+    assert hit_prism(cam, vw, vh, probe.x, probe.y, rear_wide)
+    assert hit_prism(cam, vw, vh, probe.x, probe.y, front_small)
+
+    assert hit_test(cam, vw, vh, probe.x, probe.y, [rear_wide, front_small], districts) == .Some(.Building(2))
+    assert hit_test(cam, vw, vh, probe.x, probe.y, [front_small, rear_wide], districts) == .Some(.Building(2))
+}
