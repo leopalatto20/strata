@@ -1,0 +1,541 @@
+namespace strata.scrubber
+
+// Timeline playback and the bottom timeline bar.
+//
+// `Playback` is the pure playback state machine: the current commit index, play/pause, the
+// speed, and a tick generation. While playing, the app schedules one `ScrubMsg.Tick(gen)` every
+// `TICK_MS` milliseconds; each tick advances the commit by `Speed.commits_per_sec` worth of
+// commits (carrying fractions between ticks). Pausing or restarting bumps `tick_gen`, so a tick
+// from an older chain is ignored and never reschedules itself.
+//
+// `draw_bar` renders the bar: play/pause, step and speed controls, the commit HUD, and a
+// draggable track with a commit-activity sparkline painted on a `ui.View.canvas`.
+
+/// Delay between playback ticks while playing (about 30 per second).
+pub const TICK_MS: u64 = 33
+
+/// Commits per second at `Speed.X1`.
+pub const BASE_COMMITS_PER_SEC: f32 = 2.0
+
+/// Most sparkline bars in the track; a `ui.View.canvas` holds at most 256 strokes.
+pub const MAX_SPARK_BINS: u64 = 200
+
+/// Heat at or above which a live file counts as hot in the commit HUD (amber and hotter).
+pub const HOT_HEAT: f32 = 0.45
+
+/// Height of the bottom timeline bar, in points.
+pub const BAR_H: f32 = 108.0
+
+/// Horizontal padding inside the bar, in points.
+pub const BAR_PAD_X: f32 = 16.0
+
+/// Height of the scrubber track, in points.
+pub const TRACK_H: f32 = 34.0
+
+/// Longest commit summary shown in the HUD, in bytes, before it is cut with an ellipsis.
+priv const MAX_SUMMARY_BYTES: u64 = 110
+
+/// Width of the speed selector, in points.
+priv const SPEED_W: f32 = 132.0
+
+/// Nanoseconds per second, for date formatting.
+priv const NS_PER_SEC: i64 = 1000000000
+
+/// Unix seconds outside this range are clamped before formatting (`std.time.Timestamp` holds
+/// nanoseconds in an `i64`).
+priv const MAX_ABS_UNIX_SECS: i64 = 9000000000
+
+// ---------------------------------------------------------------------------------------------
+// Playback state
+// ---------------------------------------------------------------------------------------------
+
+/// Playback speed multiplier.
+@derive(Copy, Eq, Show)
+pub enum Speed {
+    X1
+    X5
+    X20
+}
+
+/// Commits advanced per second of playback.
+pub fn Speed.commits_per_sec(s: Speed) -> f32 {
+    match s {
+        .X1 => BASE_COMMITS_PER_SEC
+        .X5 => BASE_COMMITS_PER_SEC * 5.0
+        .X20 => BASE_COMMITS_PER_SEC * 20.0
+    }
+}
+
+/// Label shown in the speed selector (`"1x"`, `"5x"`, `"20x"`).
+pub fn Speed.label(s: Speed) -> str {
+    match s {
+        .X1 => "1x"
+        .X5 => "5x"
+        .X20 => "20x"
+    }
+}
+
+/// Position in the speed selector (`0`, `1`, `2`).
+pub fn Speed.index(s: Speed) -> u64 {
+    match s {
+        .X1 => 0
+        .X5 => 1
+        .X20 => 2
+    }
+}
+
+/// The speed at selector position `i`; positions past the end pick the fastest speed.
+pub fn Speed.from_index(i: u64) -> Speed {
+    match i {
+        0 => .X1
+        1 => .X5
+        _ => .X20
+    }
+}
+
+/// Clamps `ix` to a valid commit index for a timeline of `len` commits (`0` when empty).
+pub fn clamp_ix(ix: u64, len: u64) -> u64 {
+    if len == 0 {
+        0
+    } else {
+        std.num.min(ix, len - 1)
+    }
+}
+
+/// The commit index nearest to fraction `frac` (clamped to `[0, 1]`) along a timeline of
+/// `len` commits.
+pub fn ix_at_fraction(frac: f32, len: u64) -> u64 {
+    if len <= 1 {
+        return 0
+    }
+    let f = if std.f32.is_finite(frac) { std.f32.clamp(frac, 0.0, 1.0) } else { 0.0 }
+    let last = (len - 1).to_f64()
+    clamp_ix(std.f64.round(f.to_f64() * last).to_u64(), len)
+}
+
+/// Timeline playback state.
+@derive(Copy, Show)
+pub struct Playback {
+    /// Current commit index, always `< len` (or `0` for an empty timeline).
+    pub commit_ix: u64
+    /// Number of commits in the timeline.
+    pub len: u64
+    pub playing: bool
+    pub speed: Speed
+    /// True while the pointer is dragging the scrubber track.
+    pub scrubbing: bool
+    /// Generation of the active tick chain; ticks carrying another generation are ignored.
+    pub tick_gen: u64
+    /// Fractional commits accumulated between ticks.
+    priv carry: f32
+}
+
+/// Paused playback at `commit_ix` (clamped) over `len` commits, at `Speed.X1`.
+pub fn Playback.new(len: u64, commit_ix: u64) -> Playback {
+    Playback {
+        commit_ix: clamp_ix(commit_ix, len),
+        len,
+        playing: false,
+        speed: .X1,
+        scrubbing: false,
+        tick_gen: 0,
+        carry: 0.0,
+    }
+}
+
+/// Index of the last commit.
+pub fn Playback.last_ix(p: Playback) -> u64 {
+    clamp_ix(std.u64.MAX, p.len)
+}
+
+/// Whether the current commit is the last one.
+pub fn Playback.at_end(p: Playback) -> bool {
+    p.commit_ix >= p.last_ix()
+}
+
+/// Fraction of the way through the timeline, in `[0, 1]` (`0` for one commit or none).
+pub fn Playback.fraction(p: Playback) -> f32 {
+    let last = p.last_ix()
+    if last == 0 {
+        0.0
+    } else {
+        (p.commit_ix.to_f64() / last.to_f64()).to_f32()
+    }
+}
+
+/// Moves to `ix` (clamped) and drops any fractional carry. Returns whether the commit changed.
+pub fn Playback.seek(mut p: Playback, ix: u64) -> bool {
+    let next = clamp_ix(ix, p.len)
+    p.carry = 0.0
+    if next == p.commit_ix {
+        return false
+    }
+    p.commit_ix = next
+    true
+}
+
+/// Starts playing, rewinding to the first commit when already at the end. Returns the tick
+/// generation to schedule.
+pub fn Playback.play(mut p: Playback) -> u64 {
+    if p.at_end() {
+        p.commit_ix = 0
+    }
+    p.playing = true
+    p.carry = 0.0
+    p.tick_gen += 1
+    p.tick_gen
+}
+
+/// Stops playing and retires the active tick chain.
+pub fn Playback.pause(mut p: Playback) {
+    if p.playing {
+        p.playing = false
+        p.tick_gen += 1
+    }
+    p.carry = 0.0
+}
+
+/// Steps `delta` commits (saturating at both ends) and pauses. Returns whether the commit changed.
+pub fn Playback.step(mut p: Playback, delta: i64) -> bool {
+    p.pause()
+    let target = if delta < 0 {
+        let back = (-delta).to_u64()
+        if back >= p.commit_ix { 0 } else { p.commit_ix - back }
+    } else {
+        let fwd = delta.to_u64()
+        if fwd >= std.u64.MAX - p.commit_ix { std.u64.MAX } else { p.commit_ix + fwd }
+    }
+    p.seek(target)
+}
+
+/// Advances playback by `dt_ms` milliseconds at the current speed, stopping at the last
+/// commit. Returns whether the commit changed. Does nothing while paused.
+pub fn Playback.advance(mut p: Playback, dt_ms: u64) -> bool {
+    if !p.playing {
+        return false
+    }
+    let before = p.commit_ix
+    p.carry += p.speed.commits_per_sec() * dt_ms.to_f32() / 1000.0
+    let whole = std.f32.floor(p.carry)
+    if whole >= 1.0 {
+        p.carry -= whole
+        let n = whole.to_u64()
+        let room = p.last_ix() - p.commit_ix
+        p.commit_ix += std.num.min(n, room)
+    }
+    if p.at_end() {
+        p.pause()
+    }
+    p.commit_ix != before
+}
+
+/// Messages the timeline bar sends.
+@derive(Copy, Eq, Show)
+pub enum ScrubMsg {
+    TogglePlay
+    /// Speed selector position (see `Speed.from_index`).
+    SetSpeed(u64)
+    StepBack
+    StepForward
+    /// The scrubber track was pressed, dragged or released at `frac` of its width.
+    Drag { phase: DragPhase, frac: f32 }
+    /// One playback tick from the chain with this generation.
+    Tick(u64)
+}
+
+/// Stage of a scrubber drag.
+@derive(Copy, Eq, Show)
+pub enum DragPhase {
+    Start
+    Move
+    End
+}
+
+/// What `Playback.update` changed.
+@derive(Copy, Eq, Show)
+pub struct Outcome {
+    /// The current commit changed.
+    pub moved: bool
+    /// Schedule `ScrubMsg.Tick(gen)` after `TICK_MS`.
+    pub tick: Option<u64>
+}
+
+priv fn outcome(moved: bool) -> Outcome {
+    Outcome { moved, tick: .None }
+}
+
+/// Applies one timeline bar message.
+pub fn Playback.update(mut p: Playback, msg: ScrubMsg) -> Outcome {
+    match msg {
+        .TogglePlay => {
+            if p.playing {
+                p.pause()
+                outcome(false)
+            } else {
+                let before = p.commit_ix
+                let gen = p.play()
+                Outcome { moved: p.commit_ix != before, tick: .Some(gen) }
+            }
+        }
+        .SetSpeed(i) => {
+            p.speed = Speed.from_index(i)
+            outcome(false)
+        }
+        .StepBack => outcome(p.step(-1))
+        .StepForward => outcome(p.step(1))
+        .Drag { phase, frac } => {
+            match phase {
+                .Start => {
+                    p.pause()
+                    p.scrubbing = true
+                    outcome(p.seek(ix_at_fraction(frac, p.len)))
+                }
+                .Move => {
+                    if !p.scrubbing {
+                        return outcome(false)
+                    }
+                    outcome(p.seek(ix_at_fraction(frac, p.len)))
+                }
+                .End => {
+                    let was = p.scrubbing
+                    p.scrubbing = false
+                    if !was {
+                        return outcome(false)
+                    }
+                    outcome(p.seek(ix_at_fraction(frac, p.len)))
+                }
+            }
+        }
+        .Tick(gen) => {
+            if !p.playing || gen != p.tick_gen {
+                return outcome(false)
+            }
+            let moved = p.advance(TICK_MS)
+            let again: Option<u64> = if p.playing { .Some(p.tick_gen) } else { .None }
+            Outcome { moved, tick: again }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sparkline and HUD data
+// ---------------------------------------------------------------------------------------------
+
+/// Commit-activity sparkline: `min(commits.len(), bins)` heights in `[0, 1]`.
+///
+/// Each commit contributes `ln(1 + lines_added + lines_deleted + files_touched)` to the bin that
+/// holds it; bins are then normalized by the busiest bin.
+pub fn activity_bins(commits: [strata.CommitMeta], bins: u64) -> Vec<f32> {
+    let n = commits.len()
+    let count = std.num.min(n, bins)
+    let out: Vec<f32> = Vec.filled(count, 0.0)
+    if count == 0 {
+        return out
+    }
+    for i in 0..n {
+        let c = commits[i]
+        let raw = c.lines_added + c.lines_deleted + c.files_touched
+        let b = std.num.min(i * count / n, count - 1)
+        out[b] = out[b] + std.f64.log1p(raw.to_f64()).to_f32()
+    }
+    let peak: f32 = 0.0
+    for x in out {
+        peak = std.f32.max(peak, x)
+    }
+    if peak > 0.0 {
+        for k in 0..count {
+            out[k] = out[k] / peak
+        }
+    }
+    out
+}
+
+/// Text and numbers the commit HUD shows for one commit.
+@derive(Eq, Show)
+pub struct CommitHud {
+    pub short_sha: str
+    /// UTC author date, `YYYY-MM-DD HH:MM UTC`.
+    pub date: str
+    pub author: str
+    /// First line of the message, cut to `MAX_SUMMARY_BYTES`.
+    pub summary: str
+    /// 1-based commit number.
+    pub number: u64
+    pub total_commits: u64
+    pub live_files: u64
+    pub total_loc: u64
+    /// Live files with Churn Fire heat at or above `HOT_HEAT`.
+    pub hot_files: u64
+    /// Files this commit changed.
+    pub files_touched: u64
+}
+
+/// Formats Unix seconds as `YYYY-MM-DD HH:MM UTC`.
+pub fn format_date(unix_secs: i64) -> str {
+    let s = std.num.clamp(unix_secs, -MAX_ABS_UNIX_SECS, MAX_ABS_UNIX_SECS)
+    let dt = std.time.utc(std.time.Timestamp { ns: s * NS_PER_SEC })
+    std.time.format_civil(dt, "%F %H:%M UTC")
+}
+
+/// `n` with comma thousands separators (`12345` -> `"12,345"`).
+pub fn group_thousands(n: u64) -> str {
+    let digits = "$n"
+    let len = digits.len()
+    let out = ""
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(",")
+        }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// `s` cut to at most `max_bytes` bytes on a character boundary, with `"…"` appended when cut.
+pub fn ellipsize(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let end = s.floor_char_boundary(max_bytes)
+    let out = s[0..end].trim()
+    out.push("…")
+    out
+}
+
+/// Number of live files in `state` whose heat at `state.commit_ix` is at least `HOT_HEAT`.
+pub fn hot_file_count(state: strata.CommitState, decay: f32) -> u64 {
+    let n: u64 = 0
+    for e in state.entries {
+        if strata.lens.heat_at(e.last_touched_commit, state.commit_ix, decay) >= HOT_HEAT {
+            n += 1
+        }
+    }
+    n
+}
+
+/// HUD contents for `state` (the commit at `state.commit_ix` of `t`).
+pub fn hud_for(t: strata.Timeline, state: strata.CommitState, decay: f32) -> CommitHud {
+    let ix = clamp_ix(state.commit_ix, t.len())
+    let c = t.commits[ix]
+    let author_ix = c.author_id.to_u64()
+    let author = if author_ix < t.authors.len() { t.authors[author_ix].clone() } else { "unknown" }
+    CommitHud {
+        short_sha: c.short_sha.clone(),
+        date: format_date(c.timestamp),
+        author,
+        summary: ellipsize(c.summary, MAX_SUMMARY_BYTES),
+        number: ix + 1,
+        total_commits: t.len(),
+        live_files: state.len(),
+        total_loc: state.total_lines(),
+        hot_files: hot_file_count(state, decay),
+        files_touched: c.files_touched,
+    }
+}
+
+/// One-line HUD stats: live files, total LOC, hot files and the files this commit touched.
+pub fn stats_line(h: CommitHud) -> str {
+    let s = "${group_thousands(h.live_files)} files · ${group_thousands(h.total_loc)} LOC · "
+    s.push("${group_thousands(h.hot_files)} hot · ${group_thousands(h.files_touched)} changed")
+    s
+}
+
+// ---------------------------------------------------------------------------------------------
+// Timeline bar UI
+// ---------------------------------------------------------------------------------------------
+
+priv const BAR_BG: u32 = 0x12151B
+priv const BAR_BORDER: u32 = 0x232833
+priv const TRACK_BG: u32 = 0x0B0D12
+priv const TEXT_MAIN: u32 = 0xE6E9EF
+priv const TEXT_MUTED: u32 = 0x8A93A3
+priv const SPARK_PLAYED: u32 = 0xF2A93B
+priv const SPARK_AHEAD: u32 = 0x4A5263
+priv const PLAYHEAD: u32 = 0xFFFFFF
+
+/// Draws the bottom timeline bar, `width` points wide and `BAR_H` tall.
+///
+/// `spark` is `activity_bins` for the timeline. Keys: `"bar"` > `"controls"` holds `"back"`,
+/// `"play"`, `"fwd"`, `"speed"`, `"hud"` and `"stats"`; `"bar"` > `"track"` is the scrubber.
+pub fn draw_bar(mut v: ui.View<ScrubMsg>, p: Playback, hud: CommitHud, spark: [f32], width: f32) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(BAR_BG, 1.0)),
+        border: .Some(ui.Color.from_rgb(BAR_BORDER, 1.0)),
+        border_w: 1.0,
+        pad: ui.Insets { left: BAR_PAD_X, top: 10.0, right: BAR_PAD_X, bottom: 10.0 },
+    })
+    let meta_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_MUTED, 1.0)),
+        font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.92 },
+    })
+    let summary_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_MAIN, 1.0)),
+        font: ui.Font { face: ui.FACE_MEDIUM },
+    })
+    let stats_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_MUTED, 1.0)),
+        font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.92, align: .Right },
+    })
+    let clip_st = v.style(ui.Style { clip_children: true })
+    let track_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(TRACK_BG, 1.0)),
+        radius: 6.0,
+        clip_children: true,
+    })
+    let track_w = std.f32.max(width - 2.0 * BAR_PAD_X, 1.0)
+    let frac = p.fraction()
+    let play_label = if p.playing { "❚❚ Pause" } else { "▶ Play" }
+    let small = ui.kit.ButtonStyle { size: .Sm }
+
+    v.col("bar", ui.Box { h: .Fixed(BAR_H), gap: 10.0, style: bar_st }) { mut v =>
+        v.row("controls", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "back", "←", small, .Dark, ScrubMsg.StepBack)
+            ui.kit.button(mut v, "play", play_label, ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, ScrubMsg.TogglePlay)
+            ui.kit.button(mut v, "fwd", "→", small, .Dark, ScrubMsg.StepForward)
+            ui.kit.segments(mut v, "speed", ["1x", "5x", "20x"], p.speed.index(), SPEED_W, .Dark, { i => ScrubMsg.SetSpeed(i) })
+            v.col("hud", ui.Box { gap: 2.0, style: clip_st }) { mut v =>
+                v.text("meta", "${hud.short_sha} · ${hud.date} · ${hud.author} · ${hud.number}/${hud.total_commits}", meta_st)
+                v.text("summary", hud.summary, summary_st)
+            }
+            v.text_box("stats", stats_line(hud), .Hug, .Hug, stats_st)
+        }
+        v.stack("track", ui.Box { w: .Fixed(track_w), h: .Fixed(TRACK_H), style: track_st }) { mut v =>
+            v.on_drag { e => .Some(track_drag(e)) }
+            v.canvas("spark", ui.Size { w: track_w, h: TRACK_H }) { mut c, _t =>
+                paint_track(mut c, spark, frac, track_w, TRACK_H)
+            }
+        }
+    }
+}
+
+/// Maps a drag on the track to a `ScrubMsg.Drag` at the pointer's fraction of the track width.
+pub fn track_drag(e: ui.DragEvent) -> ScrubMsg {
+    let frac = if e.rect.w > 0.0 { (e.x - e.rect.x) / e.rect.w } else { 0.0 }
+    let phase = match e.kind {
+        .Start => DragPhase.Start
+        .Move => DragPhase.Move
+        _ => DragPhase.End
+    }
+    ScrubMsg.Drag { phase, frac }
+}
+
+/// Paints the sparkline bars (played part in amber), then the playhead at `frac`.
+priv fn paint_track(mut c: ui.canvas.Ctx, spark: [f32], frac: f32, w: f32, h: f32) {
+    let n = spark.len()
+    let head_x = std.f32.clamp(frac, 0.0, 1.0) * w
+    if n > 0 {
+        let bw = w / n.to_f32()
+        let line_w = std.f32.max(bw * 0.7, 1.0)
+        let played = ui.canvas.StrokeStyle { width: line_w, ink: ui.Color.from_rgb(SPARK_PLAYED, 0.9) }
+        let ahead = ui.canvas.StrokeStyle { width: line_w, ink: ui.Color.from_rgb(SPARK_AHEAD, 0.8) }
+        let base = h - 3.0
+        for i in 0..n {
+            let x = (i.to_f32() + 0.5) * bw
+            let bar_h = 2.0 + spark[i] * (h - 8.0)
+            let st = if x <= head_x { played } else { ahead }
+            c.line(ui.canvas.Pt { x, y: base }, ui.canvas.Pt { x, y: base - bar_h }, st)
+        }
+    }
+    let head = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.from_rgb(PLAYHEAD, 0.95) }
+    c.line(ui.canvas.Pt { x: head_x, y: 1.0 }, ui.canvas.Pt { x: head_x, y: h - 1.0 }, head)
+}

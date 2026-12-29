@@ -15,14 +15,19 @@ test "resolve_repo_path uses first argument" {
     assert resolve_repo_path(args) == "/tmp/example-repo"
 }
 
-test "run_app loads Strata's own history and returns zero" {
-    provide { std.sys.SystemFs, std.sys.Stdio.Null } {
-        assert run_app(".") == 0
+test "the desktop shell model loads Strata's own history at HEAD" {
+    provide { std.sys.SystemFs } {
+        let (vw, vh) = strata.app.viewport_for(strata.app.WINDOW_W, strata.app.WINDOW_H)
+        let m = strata.app.load(".", vw, vh)?
+        assert m.playback.commit_ix == m.timeline.head_ix()
+        assert m.state.commit_ix == m.timeline.head_ix()
+        assert m.layout.lot_count() == m.timeline.file_count()
+        assert m.scene.tris.len() > 0
     }
 }
 
 test "run_app returns one outside a Git repository" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Null } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Null, ui.WindowHost } {
         let tmp = std.r#test.TempDir.with_prefix("strata-norepo")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         assert run_app(tmp.path()) == 1

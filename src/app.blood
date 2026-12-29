@@ -1,0 +1,669 @@
+namespace strata.app
+
+// The playable desktop shell.
+//
+// One dark window: a top bar (repository name and the lens switcher), a full-bleed isometric
+// city viewport, and the bottom timeline bar from `strata.scrubber`.
+//
+// `Model` owns the loaded `Timeline`, its union `CityLayout`, the cached `CommitState` of the
+// current commit, the camera, and the reused `SceneBuffers`. `update` applies one message and
+// then calls `Model.sync_scene`, which re-renders the city into `scene` only when something the
+// frame depends on changed (camera, viewport, lens, focus, hover, selection or commit). `view`
+// hands those triangles to `ui.View.tris`, so redraws that change nothing in the city (a button
+// hover, a tooltip move) reuse the last mesh.
+//
+// The viewport size is learned from pointer events (`ui.InputEvent.rect`). If the window was
+// resized and no pointer event has arrived yet, `view` renders that one frame into a temporary
+// buffer at the real size.
+
+/// Initial window size, in points.
+pub const WINDOW_W: f32 = 1280.0
+pub const WINDOW_H: f32 = 820.0
+
+/// Height of the top bar, in points.
+pub const TOP_BAR_H: f32 = 48.0
+
+/// Fraction of the viewport the fitted city spans along its tighter axis.
+pub const FIT_MARGIN: f32 = 0.88
+
+/// Zoom limits, as multiples of the fitted zoom.
+pub const MIN_ZOOM_FRAC: f32 = 0.15
+pub const MAX_ZOOM_FRAC: f32 = 40.0
+
+/// Pointer travel, in points, under which a press and release counts as a click.
+pub const CLICK_SLOP: f32 = 4.0
+
+/// Zoom exponent per point of vertical wheel delta (`factor = exp(-dy * rate)`).
+priv const WHEEL_ZOOM_RATE: f32 = 0.01
+/// Largest zoom change from one wheel event.
+priv const MAX_WHEEL_FACTOR: f32 = 2.0
+
+/// City world size per square root of the file count, and its bounds, in world units.
+priv const WORLD_PER_SQRT_FILE: f32 = 24.0
+priv const MIN_WORLD: f32 = 160.0
+priv const MAX_WORLD: f32 = 6000.0
+
+/// Tooltip placement relative to the pointer, and the space it reserves at the viewport edge.
+priv const TOOLTIP_OFFSET: f32 = 16.0
+priv const TOOLTIP_RESERVE_W: f32 = 340.0
+priv const TOOLTIP_RESERVE_H: f32 = 60.0
+/// Longest path shown in the tooltip, in bytes.
+priv const TOOLTIP_PATH_BYTES: u64 = 90
+
+priv const TOP_BG: u32 = 0x12151B
+priv const TOP_BORDER: u32 = 0x232833
+priv const TEXT_MAIN: u32 = 0xE6E9EF
+priv const TEXT_MUTED: u32 = 0x8A93A3
+priv const TIP_BG: u32 = 0x1B1F27
+priv const TIP_BORDER: u32 = 0x343B48
+
+/// Lens switcher labels, in `LensKind` order.
+pub const LENS_LABELS: [str; 2] = ["Churn Fire", "Language"]
+
+// ---------------------------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------------------------
+
+/// What happened to the pointer over the city viewport.
+@derive(Copy, Eq, Show)
+pub enum PointerKind {
+    /// Left button pressed.
+    Down
+    Move
+    Up
+    Cancel
+    /// Pointer left the viewport.
+    Leave
+    /// Wheel or trackpad scroll; see `Pointer.dy`.
+    Wheel
+}
+
+/// A pointer event over the city viewport, in viewport-local points.
+@derive(Copy, Show)
+pub struct Pointer {
+    pub kind: PointerKind
+    pub x: f32
+    pub y: f32
+    /// Viewport size when the event arrived.
+    pub w: f32
+    pub h: f32
+    /// Vertical scroll delta for `Wheel` (`+dy` scrolls down, which zooms out).
+    pub dy: f32
+}
+
+/// App messages.
+@derive(Copy, Show)
+pub enum Msg {
+    /// Lens switcher position (`0` Churn Fire, `1` Language).
+    SetLens(u64)
+    Pointer(Pointer)
+    Scrub(strata.scrubber.ScrubMsg)
+    ClearFocus
+    /// Re-fit the camera to the whole city.
+    FitView
+}
+
+// ---------------------------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------------------------
+
+/// Viewport drag-pan state.
+@derive(Copy, Show)
+pub struct DragState {
+    /// Left button is down on the viewport.
+    pub pressed: bool
+    pub last_x: f32
+    pub last_y: f32
+    /// Total pointer travel since the press, in points.
+    pub travel: f32
+}
+
+/// Everything one rendered frame of the city depends on (floats compared by bits).
+@derive(Copy, Eq)
+priv struct SceneKey {
+    priv pan_x: u32
+    priv pan_y: u32
+    priv zoom: u32
+    priv vw: u32
+    priv vh: u32
+    priv lens: strata.lens.LensKind
+    priv focus: strata.lens.FocusState
+    priv hovered: Option<u32>
+    priv selected: Option<u32>
+    priv commit_ix: u64
+}
+
+/// App state for the desktop shell.
+pub struct Model {
+    pub timeline: strata.Timeline
+    pub layout: strata.layout.CityLayout
+    /// Live files at `playback.commit_ix`.
+    pub state: strata.CommitState
+    pub cam: strata.iso.Camera
+    /// Last rendered city frame (matches the current state once `sync_scene` ran).
+    pub scene: strata.render.SceneBuffers
+    pub stats: strata.render.RenderStats
+    pub lens: strata.lens.LensKind
+    pub focus: strata.lens.FocusState
+    pub hover: Option<strata.iso.HitTarget>
+    /// Last pointer position over the viewport, for the tooltip.
+    pub hover_x: f32
+    pub hover_y: f32
+    pub viewport_w: f32
+    pub viewport_h: f32
+    pub drag: DragState
+    pub playback: strata.scrubber.Playback
+    /// Commit-activity sparkline (`strata.scrubber.activity_bins`).
+    pub sparkline: Vec<f32>
+    /// Basename of the repository root.
+    pub repo_name: str
+    /// Zoom that frames the whole city in the current viewport.
+    pub fit_zoom: f32
+    /// The user panned or zoomed, so viewport resizes no longer re-fit the camera.
+    pub camera_moved: bool
+    /// Tallest building anywhere in history, for camera fitting.
+    priv max_height: f32
+    priv scene_key: Option<SceneKey>
+}
+
+/// Loads the repository containing `repo_path` and builds the shell's model for a
+/// `viewport_w` x `viewport_h` city viewport.
+pub fn load(
+    repo_path: str, viewport_w: f32, viewport_h: f32,
+) -> Model needs { std.sys.Fs } fails { strata.IngestError, git.Error, std.sys.IoError } {
+    let t = strata.Timeline.load(repo_path)?
+    let fallback = repo_basename(repo_path)
+    Model.new(move t, fallback, viewport_w, viewport_h)?
+}
+
+/// Builds the model at `HEAD`: union layout, cached state, fitted camera and first frame.
+///
+/// `fallback_name` names the repository when `timeline.repo_root` is empty (a bare repository).
+pub fn Model.new(
+    move timeline: strata.Timeline, fallback_name: str, viewport_w: f32, viewport_h: f32,
+) -> Model fails { strata.IngestError } {
+    let world = world_size(timeline.file_count())
+    let layout = strata.layout.build_layout(timeline, world, world)
+    let head = timeline.head_ix()
+    let state = timeline.state_at(head)?
+    let playback = strata.scrubber.Playback.new(timeline.len(), head)
+    let sparkline = strata.scrubber.activity_bins(timeline.commits, strata.scrubber.MAX_SPARK_BINS)
+    let root_name = repo_basename(timeline.repo_root)
+    let repo_name = if root_name.is_empty() || root_name == "." { fallback_name.clone() } else { root_name }
+    let max_height: f32 = strata.lens.MIN_BUILDING_HEIGHT
+    for p in timeline.peaks {
+        max_height = std.f32.max(max_height, strata.lens.building_height(p.lines, p.bytes))
+    }
+    let files = timeline.file_count()
+    let m = Model {
+        timeline,
+        layout,
+        state,
+        cam: strata.iso.Camera.default(),
+        scene: strata.render.SceneBuffers.with_capacity(files, files / 4 + 1),
+        stats: strata.render.RenderStats {
+            visible_buildings: 0,
+            district_pads: 0,
+            ao_shadows: 0,
+            ground_tris: 0,
+            building_tris: 0,
+            total_tris: 0,
+        },
+        lens: strata.lens.LensKind.default(),
+        focus: .None,
+        hover: .None,
+        hover_x: 0.0,
+        hover_y: 0.0,
+        viewport_w: std.f32.max(viewport_w, 1.0),
+        viewport_h: std.f32.max(viewport_h, 1.0),
+        drag: DragState { pressed: false, last_x: 0.0, last_y: 0.0, travel: 0.0 },
+        playback,
+        sparkline,
+        repo_name,
+        fit_zoom: 1.0,
+        camera_moved: false,
+        max_height,
+        scene_key: .None,
+    }
+    m.fit()
+    m.sync_scene()
+    m
+}
+
+/// The city viewport size for a window of `win_w` x `win_h` points.
+pub fn viewport_for(win_w: f32, win_h: f32) -> (f32, f32) {
+    (std.f32.max(win_w, 1.0), std.f32.max(win_h - TOP_BAR_H - strata.scrubber.BAR_H, 1.0))
+}
+
+/// Last non-empty `/`-separated segment of `path` (`"."` when there is none).
+pub fn repo_basename(path: str) -> str {
+    let segs = path.split("/")
+    let n = segs.len()
+    for k in 0..n {
+        let s = segs[n - 1 - k]
+        if !s.is_empty() {
+            return s.clone()
+        }
+    }
+    "."
+}
+
+/// Square world size for a city of `file_count` files.
+pub fn world_size(file_count: u64) -> f32 {
+    let raw = std.f32.sqrt(std.num.max(file_count, 1).to_f32()) * WORLD_PER_SQRT_FILE
+    std.f32.clamp(raw, MIN_WORLD, MAX_WORLD)
+}
+
+/// A camera that centers the whole `world_w` x `world_h` city, with buildings up to
+/// `max_height` tall, in a `viewport_w` x `viewport_h` viewport with `FIT_MARGIN` to spare.
+pub fn fit_camera(world_w: f32, world_h: f32, max_height: f32, viewport_w: f32, viewport_h: f32) -> strata.iso.Camera {
+    let span_x = (world_w + world_h) * strata.iso.ISO_X_SCALE
+    let span_y = (world_w + world_h) * strata.iso.ISO_Y_SCALE + max_height * strata.iso.ISO_Z_SCALE
+    if !(span_x > 0.0) || !(span_y > 0.0) || !(viewport_w > 0.0) || !(viewport_h > 0.0) {
+        return strata.iso.Camera.default()
+    }
+    let zoom = std.f32.min(viewport_w * FIT_MARGIN / span_x, viewport_h * FIT_MARGIN / span_y)
+    // Projected bounds at zoom 1: x in [-world_h, world_w], y in [-max_height, (w + h) / 2].
+    let cx = (world_w - world_h) * 0.5 * strata.iso.ISO_X_SCALE
+    let cy = ((world_w + world_h) * strata.iso.ISO_Y_SCALE - max_height * strata.iso.ISO_Z_SCALE) * 0.5
+    strata.iso.Camera.new(-cx * zoom, -cy * zoom, zoom)
+}
+
+/// Frames the whole city in the current viewport.
+pub fn Model.fit(mut m: Model) {
+    m.cam = fit_camera(m.layout.world_w, m.layout.world_h, m.max_height, m.viewport_w, m.viewport_h)
+    m.fit_zoom = m.cam.zoom
+    m.camera_moved = false
+}
+
+/// File id of the hovered building, if any.
+pub fn Model.hovered_file(m: Model) -> Option<u32> {
+    if m.hover is .Some(.Building(f)) { .Some(f) } else { .None }
+}
+
+/// File id of the focused (selected) building, if any.
+pub fn Model.selected_file(m: Model) -> Option<u32> {
+    if m.focus is .Building(f) { .Some(f) } else { .None }
+}
+
+/// Render parameters for the current state at a `vw` x `vh` viewport.
+pub fn Model.scene_params(m: Model, vw: f32, vh: f32) -> strata.render.SceneParams {
+    strata.render.SceneParams {
+        cam: m.cam,
+        viewport_w: vw,
+        viewport_h: vh,
+        lens: m.lens,
+        focus: m.focus,
+        hovered: m.hovered_file(),
+        selected: m.selected_file(),
+    }
+}
+
+priv fn Model.key(m: Model) -> SceneKey {
+    SceneKey {
+        pan_x: m.cam.pan_x.to_bits(),
+        pan_y: m.cam.pan_y.to_bits(),
+        zoom: m.cam.zoom.to_bits(),
+        vw: m.viewport_w.to_bits(),
+        vh: m.viewport_h.to_bits(),
+        lens: m.lens,
+        focus: m.focus,
+        hovered: m.hovered_file(),
+        selected: m.selected_file(),
+        commit_ix: m.state.commit_ix,
+    }
+}
+
+/// Re-renders `scene` if anything the frame depends on changed since the last render.
+/// Returns whether it rendered.
+pub fn Model.sync_scene(mut m: Model) -> bool {
+    let key = m.key()
+    if m.scene_key is .Some(k) {
+        if k == key {
+            return false
+        }
+    }
+    let params = m.scene_params(m.viewport_w, m.viewport_h)
+    m.stats = strata.render.render_scene(mut m.scene, m.layout, m.state, m.timeline.files, params)
+    m.scene_key = .Some(key)
+    true
+}
+
+/// Reloads `state` for `playback.commit_ix`. Returns whether it changed.
+pub fn Model.load_commit(mut m: Model) -> bool {
+    let ix = m.playback.commit_ix
+    if ix == m.state.commit_ix {
+        return false
+    }
+    // `Playback` keeps `ix` in range, so `state_at` cannot fail here; keep the old state if it does.
+    let next = m.timeline.state_at(ix) catch {
+        strata.IngestError.CommitOutOfRange { .. } | strata.IngestError.ZeroStride | strata.IngestError.UnbornHead => return false,
+    }
+    m.state = next
+    true
+}
+
+/// Sets the lens.
+pub fn Model.set_lens(mut m: Model, lens: strata.lens.LensKind) {
+    m.lens = lens
+}
+
+/// The lens at lens switcher position `i`.
+pub fn lens_from_index(i: u64) -> strata.lens.LensKind {
+    if i == 0 { .ChurnFire } else { .Language }
+}
+
+/// Lens switcher position of `lens`.
+pub fn lens_index(lens: strata.lens.LensKind) -> u64 {
+    match lens {
+        .ChurnFire => 0
+        .Language => 1
+    }
+}
+
+/// What lies under viewport point `(x, y)` in the last rendered frame.
+pub fn Model.hit(m: Model, x: f32, y: f32) -> Option<strata.iso.HitTarget> {
+    strata.iso.hit_test(m.cam, m.viewport_w, m.viewport_h, x, y, m.scene.prisms, m.scene.districts)
+}
+
+/// Focuses what lies under `(x, y)`: a building, or a nested district. The root district and
+/// empty space clear the focus.
+pub fn Model.click(mut m: Model, x: f32, y: f32) {
+    m.sync_scene()
+    m.focus = match m.hit(x, y) {
+        .Some(.Building(f)) => .Building(f)
+        .Some(.District(d)) => if d == 0 { .None } else { .District(d) }
+        .None => .None
+    }
+}
+
+/// Updates the hover target for the pointer at `(x, y)`.
+pub fn Model.hover_at(mut m: Model, x: f32, y: f32) {
+    m.sync_scene()
+    m.hover_x = x
+    m.hover_y = y
+    m.hover = m.hit(x, y)
+}
+
+/// Zooms by `factor` around viewport point `(x, y)`, within the zoom limits.
+pub fn Model.zoom_at(mut m: Model, x: f32, y: f32, factor: f32) {
+    let lo = m.fit_zoom * MIN_ZOOM_FRAC
+    let hi = m.fit_zoom * MAX_ZOOM_FRAC
+    m.cam.zoom_at(x, y, m.viewport_w, m.viewport_h, factor, lo, hi)
+    m.camera_moved = true
+}
+
+/// Pans by a screen-space delta.
+pub fn Model.pan(mut m: Model, dx: f32, dy: f32) {
+    m.cam.pan_by_screen(dx, dy)
+    m.camera_moved = true
+}
+
+/// Adopts a new viewport size, re-fitting the camera if the user has not moved it.
+pub fn Model.resize(mut m: Model, w: f32, h: f32) {
+    if !(w > 0.0) || !(h > 0.0) || (w == m.viewport_w && h == m.viewport_h) {
+        return
+    }
+    m.viewport_w = w
+    m.viewport_h = h
+    if !m.camera_moved {
+        m.fit()
+    }
+}
+
+/// Applies one viewport pointer event: drag to pan, wheel to zoom, hover, and click to focus.
+pub fn Model.pointer(mut m: Model, p: Pointer) {
+    m.resize(p.w, p.h)
+    match p.kind {
+        .Down => {
+            m.drag = DragState { pressed: true, last_x: p.x, last_y: p.y, travel: 0.0 }
+        }
+        .Move => {
+            if m.drag.pressed {
+                let dx = p.x - m.drag.last_x
+                let dy = p.y - m.drag.last_y
+                m.drag.travel += std.f32.abs(dx) + std.f32.abs(dy)
+                m.drag.last_x = p.x
+                m.drag.last_y = p.y
+                if m.drag.travel >= CLICK_SLOP {
+                    m.pan(dx, dy)
+                }
+            } else {
+                m.hover_at(p.x, p.y)
+            }
+        }
+        .Up => {
+            let was_click = m.drag.pressed && m.drag.travel < CLICK_SLOP
+            m.drag.pressed = false
+            if was_click {
+                m.click(p.x, p.y)
+            }
+            m.hover_at(p.x, p.y)
+        }
+        .Cancel => m.drag.pressed = false
+        .Leave => {
+            if !m.drag.pressed {
+                m.hover = .None
+            }
+        }
+        .Wheel => {
+            let factor = std.f32.clamp(std.f32.exp(-p.dy * WHEEL_ZOOM_RATE), 1.0 / MAX_WHEEL_FACTOR, MAX_WHEEL_FACTOR)
+            m.zoom_at(p.x, p.y, factor)
+            m.hover_at(p.x, p.y)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------------------------
+
+/// Applies one message (the `on` callback of `ui.app.run`).
+pub fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match msg {
+        .SetLens(i) => m.set_lens(lens_from_index(i))
+        .Pointer(p) => m.pointer(p)
+        .Scrub(s) => {
+            let out = m.playback.update(s)
+            if out.tick is .Some(gen) {
+                cmds.after(std.time.millis(strata.scrubber.TICK_MS.to_i64()), Msg.Scrub(.Tick(gen)))
+            }
+            if out.moved && m.load_commit() && m.hover.is_some() && !m.drag.pressed {
+                // Buildings come and go between commits: re-pick what is under the pointer.
+                m.hover_at(m.hover_x, m.hover_y)
+            }
+        }
+        .ClearFocus => m.focus = .None
+        .FitView => m.fit()
+    }
+    let _ = m.sync_scene()
+}
+
+// ---------------------------------------------------------------------------------------------
+// View
+// ---------------------------------------------------------------------------------------------
+
+/// Draws the whole window (the `draw` callback of `ui.app.run`).
+///
+/// Keys: `"root"` > `"top"` (with `"repo"` and `"lens"`), `"viewport"` (the city, with the
+/// `"tip"` tooltip), and the `"timeline"` scope holding `strata.scrubber.draw_bar`'s `"bar"`.
+pub fn view(m: Model, mut v: ui.View<Msg>) {
+    let win_w = v.width()
+    let win_h = v.height()
+    let (vw, vh) = viewport_for(win_w, win_h)
+    let bg = strata.lens.Rgb.hex(strata.lens.BACKGROUND_RGB).to_color(1.0)
+    let root_st = v.style(ui.Style { bg: .Some(bg) })
+    v.col("root", ui.Box { h: .Fill, style: root_st }) { mut v =>
+        v.key(ui.KeyIn.Space, ui.Mods {}, Msg.Scrub(.TogglePlay))
+        v.key(ui.KeyIn.Left, ui.Mods {}, Msg.Scrub(.StepBack))
+        v.key(ui.KeyIn.Right, ui.Mods {}, Msg.Scrub(.StepForward))
+        v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.ClearFocus)
+        v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, Msg.FitView)
+        draw_top_bar(m, mut v)
+        draw_viewport(m, mut v, vw, vh)
+        let hud = strata.scrubber.hud_for(m.timeline, m.state, strata.lens.DEFAULT_HEAT_DECAY)
+        v.scope("timeline", { move s: strata.scrubber.ScrubMsg => Msg.Scrub(s) }) { mut v =>
+            strata.scrubber.draw_bar(mut v, m.playback, hud, m.sparkline, win_w)
+        }
+    }
+}
+
+priv fn draw_top_bar(m: Model, mut v: ui.View<Msg>) {
+    let top_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(TOP_BG, 1.0)),
+        border: .Some(ui.Color.from_rgb(TOP_BORDER, 1.0)),
+        border_w: 1.0,
+        pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 },
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_MAIN, 1.0)),
+        font: ui.Font { face: ui.FACE_SEMIBOLD, scale: 1.15 },
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_MUTED, 1.0)),
+        font: ui.Font { scale: 0.92 },
+    })
+    let t = m.timeline
+    let info = "${strata.scrubber.group_thousands(t.file_count())} paths · ${strata.scrubber.group_thousands(t.author_count())} authors"
+    v.row("top", ui.Box { h: .Fixed(TOP_BAR_H), gap: 14.0, align: .Center, style: top_st }) { mut v =>
+        v.text_box("repo", m.repo_name, .Hug, .Hug, title_st)
+        v.text_box("info", info, .Hug, .Hug, muted_st)
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        v.text_box("hint", "drag to pan · scroll to zoom · click to focus · F to fit", .Hug, .Hug, muted_st)
+        ui.kit.segments(mut v, "lens", LENS_LABELS, lens_index(m.lens), 220.0, .Dark, { i => Msg.SetLens(i) })
+    }
+}
+
+priv fn draw_viewport(m: Model, mut v: ui.View<Msg>, vw: f32, vh: f32) {
+    let vp_st = v.style(ui.Style { clip_children: true })
+    v.stack("viewport", ui.Box { h: .Fill, style: vp_st }) { mut v =>
+        if vw == m.viewport_w && vh == m.viewport_h && m.scene_key.is_some() {
+            v.tris(m.scene.tris)
+        } else {
+            // Resized since the last pointer event: render this frame at the real size.
+            let buf = strata.render.SceneBuffers.new()
+            let _ = strata.render.render_scene(mut buf, m.layout, m.state, m.timeline.files, m.scene_params(vw, vh))
+            v.tris(buf.tris)
+        }
+        if m.hover is .Some(target) {
+            if !m.drag.pressed {
+                draw_tooltip(m, mut v, target, vw, vh)
+            }
+        }
+    }
+    v.on_input { move e => pointer_reply(e) }
+}
+
+/// Maps raw viewport input to `Msg.Pointer` (left button only for presses).
+pub fn pointer_reply(e: ui.InputEvent) -> ui.Reply<Msg> {
+    let kind: PointerKind = match e.kind {
+        .Down { button, .. } => {
+            if button != ui.Button.Left {
+                return .Pass
+            }
+            .Down
+        }
+        .Move => .Move
+        .Up { .. } => .Up
+        .Cancel => .Cancel
+        .Leave => .Leave
+        .Wheel { .. } => .Wheel
+        _ => return .Pass
+    }
+    let dy: f32 = if e.kind is .Wheel { dy, .. } { dy } else { 0.0 }
+    .Send(Msg.Pointer(Pointer { kind, x: e.x, y: e.y, w: e.rect.w, h: e.rect.h, dy }))
+}
+
+/// Binary search for `file_id` in `state.entries` (sorted by `file_id`).
+pub fn entry_for(state: strata.CommitState, file_id: u32) -> Option<strata.FileEntry> {
+    let lo: u64 = 0
+    let hi = state.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let f = state.entries[mid].file_id
+        if f < file_id {
+            lo = mid + 1
+        } else if f > file_id {
+            hi = mid
+        } else {
+            return .Some(state.entries[mid])
+        }
+    }
+    .None
+}
+
+/// Tooltip title and detail line for a hover target.
+pub fn tooltip_lines(m: Model, target: strata.iso.HitTarget) -> (str, str) {
+    match target {
+        .Building(f) => {
+            let fid = f.to_u64()
+            let path = if fid < m.timeline.files.len() { m.timeline.files[fid].clone() } else { "file #$fid" }
+            let detail = match entry_for(m.state, f) {
+                .Some(e) => {
+                    let age = strata.lens.commit_age(e.last_touched_commit, m.state.commit_ix)
+                    let when = if age == 0 { "touched this commit" } else if age == 1 { "touched 1 commit ago" } else { "touched $age commits ago" }
+                    "${strata.scrubber.group_thousands(e.lines)} LOC · churn ${e.churn_count} · $when"
+                }
+                .None => "not present at this commit"
+            }
+            (strata.scrubber.ellipsize(path, TOOLTIP_PATH_BYTES), detail)
+        }
+        .District(d) => {
+            let name = match m.layout.district_for(d) {
+                .Some(b) => if b.path.is_empty() { m.repo_name.clone() } else { "${b.path}/" }
+                .None => "district #$d"
+            }
+            let files: u64 = 0
+            let loc: u64 = 0
+            for e in m.state.entries {
+                if m.layout.lot_for(e.file_id) is .Some(lot) {
+                    if strata.render.district_within(m.layout, lot.district_id, d) {
+                        files += 1
+                        loc += e.lines
+                    }
+                }
+            }
+            let detail = "district · ${strata.scrubber.group_thousands(files)} live files · ${strata.scrubber.group_thousands(loc)} LOC"
+            (strata.scrubber.ellipsize(name, TOOLTIP_PATH_BYTES), detail)
+        }
+    }
+}
+
+priv fn draw_tooltip(m: Model, mut v: ui.View<Msg>, target: strata.iso.HitTarget, vw: f32, vh: f32) {
+    let (title, detail) = tooltip_lines(m, target)
+    let x = std.f32.max(std.f32.min(m.hover_x + TOOLTIP_OFFSET, vw - TOOLTIP_RESERVE_W), 0.0)
+    let y = std.f32.max(std.f32.min(m.hover_y + TOOLTIP_OFFSET, vh - TOOLTIP_RESERVE_H), 0.0)
+    let tip_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(TIP_BG, 0.96)),
+        border: .Some(ui.Color.from_rgb(TIP_BORDER, 1.0)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets { left: 10.0, top: 7.0, right: 10.0, bottom: 7.0 },
+        shadow_blur: 12.0,
+        shadow_dy: 4.0,
+        shadow_alpha: 0.4,
+        overlay: true,
+        blocks_input: false,
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_MAIN, 1.0)),
+        font: ui.Font { face: ui.FACE_MEDIUM },
+    })
+    let detail_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_MUTED, 1.0)),
+        font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.9 },
+    })
+    v.col("tip_layer", ui.Box { h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("tip", ui.Box { w: .Hug, gap: 3.0, style: tip_st }) { mut v =>
+            v.text_box("title", title, .Hug, .Hug, title_st)
+            v.text_box("detail", detail, .Hug, .Hug, detail_st)
+        }
+    }
+}
+
+/// Opens the desktop window and runs until it closes. Returns `0` on a clean exit, `2` if the
+/// window could not be opened.
+pub fn run(move m: Model) -> u8 needs { ui.WindowHost } {
+    let title = "Strata — ${m.repo_name}"
+    ui.app.run(title, WINDOW_W, WINDOW_H, move m, view, update)
+}

@@ -20,15 +20,22 @@ pub fn summarize(t: Timeline) -> str fails { IngestError } {
     s
 }
 
-/// Application entry point: loads the repository's timeline and prints its summary.
+/// Application entry point: loads the repository's timeline, prints its summary, and runs the
+/// desktop shell until its window closes.
 ///
-/// Placeholder for the Phase 1.5 desktop shell. Returns the process exit status.
-pub fn run_app(repo_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+/// Returns the process exit status: `0` after a clean exit, `1` when the repository cannot be
+/// loaded (with the reason on stderr), and `2` when the window cannot be opened.
+pub fn run_app(repo_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
     try {
-        let t = Timeline.load(repo_path)?
-        let line = "strata: ${summarize(t)?}\n"
+        let (vw, vh) = strata.app.viewport_for(strata.app.WINDOW_W, strata.app.WINDOW_H)
+        let model = strata.app.load(repo_path, vw, vh)?
+        let line = "strata: ${summarize(model.timeline)?}\n"
         std.sys.Stdio.write_out(std.bytes.of_str(line))?
-        0
+        let code = strata.app.run(move model)
+        if code != 0 {
+            std.sys.Stdio.eprintln("strata: cannot open a desktop window (status $code)")
+        }
+        code
     } catch {
         IngestError.UnbornHead => {
             std.sys.Stdio.eprintln("strata: $repo_path has no commits yet")
@@ -50,7 +57,7 @@ pub fn run_app(repo_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, ui.WindowHost } {
         let args = std.os.args()
         let repo_path = resolve_repo_path(args)
         run_app(repo_path)

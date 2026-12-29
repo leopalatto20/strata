@@ -1,0 +1,435 @@
+namespace strata.app
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------------------------
+
+/// The shell model over Strata's own history, sized for the default window.
+priv fn fixture() -> Model needs { std.sys.Fs } fails { strata.IngestError, git.Error, std.sys.IoError } {
+    let (vw, vh) = viewport_for(WINDOW_W, WINDOW_H)
+    load(".", vw, vh)?
+}
+
+/// Adapts `update` to the `ui.Scene.input_with` callback shape.
+priv fn scene_on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let c = move cmds
+    update(mut m, move msg, mut c)
+    c
+}
+
+priv fn send(mut m: Model, move msg: Msg) -> ui.Cmds<Msg> {
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut m, move msg, mut cmds)
+    cmds
+}
+
+priv fn pointer(mut m: Model, kind: PointerKind, x: f32, y: f32) {
+    let _ = send(mut m, Msg.Pointer(Pointer { kind, x, y, w: m.viewport_w, h: m.viewport_h, dy: 0.0 }))
+}
+
+priv fn wheel(mut m: Model, x: f32, y: f32, dy: f32) {
+    let _ = send(mut m, Msg.Pointer(Pointer { kind: .Wheel, x, y, w: m.viewport_w, h: m.viewport_h, dy }))
+}
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+/// Center of the roof of the `k`-th rendered building, in viewport points.
+priv fn roof_center(m: Model, k: u64) -> strata.iso.Vec2 {
+    let faces = strata.iso.project_prism_faces(m.cam, m.viewport_w, m.viewport_h, m.scene.prisms[k])
+    let q = faces.top
+    strata.iso.Vec2 { x: (q.a.x + q.b.x + q.c.x + q.d.x) * 0.25, y: (q.a.y + q.b.y + q.c.y + q.d.y) * 0.25 }
+}
+
+/// A viewport point whose hit is a non-root district (not covered by any building).
+priv fn district_point(m: Model) -> Option<(f32, f32, u32)> {
+    let steps: u64 = 120
+    for i in 0..steps {
+        for j in 0..steps {
+            let wx = (i.to_f32() + 0.5) / steps.to_f32() * m.layout.world_w
+            let wy = (j.to_f32() + 0.5) / steps.to_f32() * m.layout.world_h
+            let p = strata.iso.project(m.cam, m.viewport_w, m.viewport_h, wx, wy, 0.0)
+            if m.hit(p.x, p.y) is .Some(.District(d)) {
+                if d != 0 {
+                    return .Some((p.x, p.y, d))
+                }
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Headless frames
+// ---------------------------------------------------------------------------------------------
+
+test "the full shell renders headless with isometric scene triangles" {
+    provide { std.sys.SystemFs } {
+        let m = fixture()?
+        assert m.stats.visible_buildings > 0
+        assert m.stats.total_tris == m.scene.tris.len()
+        assert m.stats.total_tris > 0
+
+        // A real headless window encodes the scene triangles into its frame buffer.
+        let w = ui.Scene.open<Msg>(256, WINDOW_W, WINDOW_H)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, view)
+        assert sh.core.fb.tris.len() >= m.stats.total_tris
+        assert sh.core.fb.quads.len() > 0
+
+        // The fake shell sees the same frame: quads for the bars, strokes for the sparkline.
+        let w2 = ui.Scene.open<Msg>(256, WINDOW_W, WINDOW_H)
+        w2.prefer(.Instant)
+        let fake = ui.FakeShell {}
+        let _ = w2.step_with(m, mut fake, ui.OutlineText {}, view)
+        assert fake.presented > 0
+        assert fake.quads > 0
+        assert fake.strokes > m.sparkline.len()
+        assert w2.slab.shown.tris.len() >= m.stats.total_tris
+    }
+}
+
+test "pointer input reaches the viewport through the scene" {
+    provide { std.sys.SystemFs } {
+        let m = fixture()?
+        let w = ui.Scene.open<Msg>(256, WINDOW_W, WINDOW_H)
+        w.prefer(.Instant)
+        let fake = ui.FakeShell {}
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, view)
+
+        // Hover the roof of a building (window y is offset by the top bar).
+        let p = roof_center(m, 0)
+        let expected = m.hit(p.x, p.y)
+        assert expected is .Some(.Building(_))
+        w.input_with(mut m, ui.Input.Move { x: p.x, y: p.y + TOP_BAR_H }, view, scene_on)
+        assert m.hover == expected
+        assert approx(m.hover_x, p.x, 0.01) && approx(m.hover_y, p.y, 0.01)
+        let _ = w.step_with(m, mut fake, ui.OutlineText {}, view)
+
+        // Press and release in place: a click focuses that building.
+        w.input_with(mut m, ui.Input.Down { x: p.x, y: p.y + TOP_BAR_H }, view, scene_on)
+        w.input_with(mut m, ui.Input.Up { x: p.x, y: p.y + TOP_BAR_H }, view, scene_on)
+        let .Some(.Building(f)) = expected else { assert false; return }
+        assert m.focus == strata.lens.FocusState.Building(f)
+        assert m.selected_file() == .Some(f)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Playback
+// ---------------------------------------------------------------------------------------------
+
+test "play at the end rewinds, ticks advance by speed, and playback stops at the last commit" {
+    let p = strata.scrubber.Playback.new(10, 99)
+    assert p.commit_ix == 9 && p.at_end() && !p.playing
+
+    let out = p.update(.TogglePlay)
+    assert p.playing && p.commit_ix == 0 && out.moved
+    let .Some(gen) = out.tick else { assert false; return }
+    assert gen == p.tick_gen
+
+    // 1x is 2 commits per second: 16 ticks of 33 ms carry past one commit.
+    let ticks: u64 = 0
+    while p.commit_ix == 0 {
+        let t = p.update(.Tick(gen))
+        assert t.tick == .Some(gen)
+        ticks += 1
+    }
+    assert ticks == 16 && p.commit_ix == 1
+
+    // 20x is 40 commits per second: every tick moves at least one commit.
+    let _ = p.update(.SetSpeed(2))
+    assert p.speed == strata.scrubber.Speed.X20
+    let before = p.commit_ix
+    let t = p.update(.Tick(gen))
+    assert t.moved && p.commit_ix == before + 1
+
+    // Run to the end: the chain stops and playback pauses.
+    loop (guard: u64 = 0) {
+        if guard > 100 { assert false; break }
+        let r = p.update(.Tick(gen))
+        if r.tick is .None { break }
+        continue(guard + 1)
+    }
+    assert p.at_end() && !p.playing
+    assert !p.update(.Tick(gen)).moved
+}
+
+test "pause retires the tick chain and stale ticks are ignored" {
+    let p = strata.scrubber.Playback.new(50, 0)
+    let .Some(g1) = p.update(.TogglePlay).tick else { assert false; return }
+    let paused = p.update(.TogglePlay)
+    assert !p.playing && paused.tick is .None
+    let .Some(g2) = p.update(.TogglePlay).tick else { assert false; return }
+    assert g2 != g1
+
+    let _ = p.update(.SetSpeed(2))
+    let stale = p.update(.Tick(g1))
+    assert !stale.moved && stale.tick is .None && p.commit_ix == 0
+    let live = p.update(.Tick(g2))
+    assert live.moved && live.tick == .Some(g2)
+}
+
+test "speed selector maps positions and labels" {
+    assert strata.scrubber.Speed.from_index(0) == strata.scrubber.Speed.X1
+    assert strata.scrubber.Speed.from_index(1) == strata.scrubber.Speed.X5
+    assert strata.scrubber.Speed.from_index(2) == strata.scrubber.Speed.X20
+    assert strata.scrubber.Speed.from_index(9) == strata.scrubber.Speed.X20
+    assert strata.scrubber.Speed.X5.label() == "5x"
+    assert strata.scrubber.Speed.X20.index() == 2
+    assert strata.scrubber.Speed.X5.commits_per_sec() == 5.0 * strata.scrubber.Speed.X1.commits_per_sec()
+    let p = strata.scrubber.Playback.new(3, 0)
+    let _ = p.update(.SetSpeed(1))
+    assert p.speed == strata.scrubber.Speed.X5
+}
+
+test "steps clamp at both ends and pause playback" {
+    let p = strata.scrubber.Playback.new(5, 0)
+    assert !p.update(.StepBack).moved && p.commit_ix == 0
+    assert p.update(.StepForward).moved && p.commit_ix == 1
+    let _ = p.update(.TogglePlay)
+    assert p.playing
+    assert p.update(.StepForward).moved && p.commit_ix == 2 && !p.playing
+    assert p.seek(4) && !p.update(.StepForward).moved && p.commit_ix == 4
+    assert strata.scrubber.clamp_ix(7, 5) == 4 && strata.scrubber.clamp_ix(3, 0) == 0
+    assert p.step(-100) && p.commit_ix == 0
+}
+
+test "dragging the track seeks by fraction only while scrubbing" {
+    let p = strata.scrubber.Playback.new(11, 0)
+    assert !p.update(.Drag { phase: .Move, frac: 0.5 }).moved
+    let _ = p.update(.TogglePlay)
+    assert p.update(.Drag { phase: .Start, frac: 0.5 }).moved
+    assert p.commit_ix == 5 && p.scrubbing && !p.playing
+    assert p.update(.Drag { phase: .Move, frac: 1.7 }).moved && p.commit_ix == 10
+    assert p.update(.Drag { phase: .End, frac: 0.0 }).moved && p.commit_ix == 0 && !p.scrubbing
+    assert !p.update(.Drag { phase: .End, frac: 1.0 }).moved
+    assert strata.scrubber.ix_at_fraction(0.25, 1) == 0
+    assert strata.scrubber.ix_at_fraction(-1.0, 9) == 0
+}
+
+test "scrub messages reload the cached commit state and schedule ticks" {
+    provide { std.sys.SystemFs } {
+        let m = fixture()?
+        let head = m.timeline.head_ix()
+        let _ = send(mut m, Msg.Scrub(.StepBack))
+        assert m.playback.commit_ix == head - 1
+        assert m.state == m.timeline.state_at(head - 1)?
+        assert !m.sync_scene()
+
+        let cmds = send(mut m, Msg.Scrub(.TogglePlay))
+        assert m.playback.playing
+        assert cmds.len() == 1
+        let .Some(ui.Effect.After { delay_ns, msg }) = cmds.pop() else { assert false; return }
+        assert delay_ns == strata.scrubber.TICK_MS * 1000000
+        let .Scrub(.Tick(gen)) = msg else { assert false; return }
+        assert gen == m.playback.tick_gen
+
+        let _ = send(mut m, Msg.Scrub(.SetSpeed(2)))
+        let next = send(mut m, Msg.Scrub(.Tick(gen)))
+        assert m.playback.commit_ix == head && m.state.commit_ix == head
+        assert !m.playback.playing && next.is_empty()
+    }
+}
+
+test "commit HUD formats dates, counts and live stats" {
+    assert strata.scrubber.format_date(0) == "1970-01-01 00:00 UTC"
+    assert strata.scrubber.format_date(1700000000) == "2023-11-14 22:13 UTC"
+    assert strata.scrubber.group_thousands(0) == "0"
+    assert strata.scrubber.group_thousands(999) == "999"
+    assert strata.scrubber.group_thousands(1234567) == "1,234,567"
+    assert strata.scrubber.ellipsize("short", 10) == "short"
+    assert strata.scrubber.ellipsize("abcdefghij", 4) == "abcd…"
+    provide { std.sys.SystemFs } {
+        let m = fixture()?
+        let hud = strata.scrubber.hud_for(m.timeline, m.state, strata.lens.DEFAULT_HEAT_DECAY)
+        let head = m.timeline.commits[m.timeline.head_ix()]
+        assert hud.short_sha == head.short_sha
+        assert hud.number == m.timeline.len() && hud.total_commits == m.timeline.len()
+        assert hud.live_files == m.state.len() && hud.total_loc == m.state.total_lines()
+        assert hud.hot_files >= 1 && hud.hot_files <= hud.live_files
+        assert strata.scrubber.stats_line(hud).contains(" LOC · ")
+        let spark = m.sparkline
+        assert spark.len() == std.num.min(m.timeline.len(), strata.scrubber.MAX_SPARK_BINS)
+        let top: f32 = 0.0
+        for x in spark {
+            assert x >= 0.0 && x <= 1.0
+            top = std.f32.max(top, x)
+        }
+        assert top == 1.0
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lens, camera, hover and focus
+// ---------------------------------------------------------------------------------------------
+
+test "lens switching flips between churn fire and language and re-renders" {
+    provide { std.sys.SystemFs } {
+        let m = fixture()?
+        assert m.lens == strata.lens.LensKind.ChurnFire
+        let _ = send(mut m, Msg.SetLens(1))
+        assert m.lens == strata.lens.LensKind.Language
+        assert !m.sync_scene()
+        let _ = send(mut m, Msg.SetLens(0))
+        assert m.lens == strata.lens.LensKind.ChurnFire
+        assert lens_index(m.lens) == 0 && lens_from_index(1) == strata.lens.LensKind.Language
+        assert LENS_LABELS.len() == 2
+    }
+}
+
+test "the initial camera frames the whole city inside the viewport" {
+    provide { std.sys.SystemFs } {
+        let m = fixture()?
+        let w = m.layout.world_w
+        let h = m.layout.world_h
+        let corners = [
+            strata.iso.project(m.cam, m.viewport_w, m.viewport_h, 0.0, 0.0, m.max_height),
+            strata.iso.project(m.cam, m.viewport_w, m.viewport_h, w, 0.0, 0.0),
+            strata.iso.project(m.cam, m.viewport_w, m.viewport_h, w, h, 0.0),
+            strata.iso.project(m.cam, m.viewport_w, m.viewport_h, 0.0, h, 0.0),
+        ]
+        for c in corners {
+            assert c.x >= 0.0 && c.x <= m.viewport_w && c.y >= 0.0 && c.y <= m.viewport_h
+        }
+        // The city's projected center sits at the viewport center.
+        let left = corners[3].x
+        let right = corners[1].x
+        assert approx((left + right) * 0.5, m.viewport_w * 0.5, 0.5)
+        assert approx(m.fit_zoom, m.cam.zoom, 0.0) && !m.camera_moved
+        let hit_all = m.stats.visible_buildings == m.state.len()
+        assert hit_all
+    }
+}
+
+test "drag pans by the pointer delta and wheel zooms around the cursor within limits" {
+    provide { std.sys.SystemFs } {
+        let m = fixture()?
+        let c0 = m.cam
+        pointer(mut m, .Down, 100.0, 100.0)
+        pointer(mut m, .Move, 130.0, 120.0)
+        pointer(mut m, .Move, 140.0, 110.0)
+        pointer(mut m, .Up, 140.0, 110.0)
+        assert approx(m.cam.pan_x, c0.pan_x + 40.0, 0.001)
+        assert approx(m.cam.pan_y, c0.pan_y + 10.0, 0.001)
+        assert m.camera_moved && !m.drag.pressed
+        assert m.focus == strata.lens.FocusState.None
+
+        // Wheel up zooms in (capped at 2x per event) keeping the ground point under the cursor.
+        let sx: f32 = 500.0
+        let sy: f32 = 300.0
+        let g0 = strata.iso.unproject_ground(m.cam, m.viewport_w, m.viewport_h, sx, sy)
+        let z0 = m.cam.zoom
+        wheel(mut m, sx, sy, -500.0)
+        assert approx(m.cam.zoom, z0 * 2.0, 0.0001)
+        let g1 = strata.iso.unproject_ground(m.cam, m.viewport_w, m.viewport_h, sx, sy)
+        assert approx(g0.x, g1.x, 0.01) && approx(g0.y, g1.y, 0.01)
+
+        for _ in 0..40 {
+            wheel(mut m, sx, sy, 500.0)
+        }
+        assert approx(m.cam.zoom, m.fit_zoom * MIN_ZOOM_FRAC, 0.0001)
+        for _ in 0..40 {
+            wheel(mut m, sx, sy, -500.0)
+        }
+        assert approx(m.cam.zoom, m.fit_zoom * MAX_ZOOM_FRAC, 0.01)
+
+        // F re-fits; a resize before any camera move re-fits to the new size.
+        let _ = send(mut m, Msg.FitView)
+        assert !m.camera_moved
+        let z_fit = m.cam.zoom
+        let _ = send(mut m, Msg.Pointer(Pointer { kind: .Move, x: 5.0, y: 5.0, w: m.viewport_w * 0.5, h: m.viewport_h * 0.5, dy: 0.0 }))
+        assert m.cam.zoom < z_fit && m.fit_zoom == m.cam.zoom
+        assert !m.sync_scene()
+    }
+}
+
+test "a small press-release jitter still counts as a click" {
+    provide { std.sys.SystemFs } {
+        let m = fixture()?
+        let p = roof_center(m, 0)
+        let c0 = m.cam
+        pointer(mut m, .Down, p.x, p.y)
+        pointer(mut m, .Move, p.x + 1.0, p.y + 1.0)
+        pointer(mut m, .Up, p.x + 1.0, p.y + 1.0)
+        assert m.cam.pan_x == c0.pan_x && m.cam.pan_y == c0.pan_y
+        assert m.focus is .Building(_)
+    }
+}
+
+test "hover picks buildings and districts, click focuses them, and empty space clears focus" {
+    provide { std.sys.SystemFs } {
+        let m = fixture()?
+        assert m.hit(2.0, 2.0) is .None
+
+        // Hover a building: tooltip shows its path and LOC.
+        let p = roof_center(m, m.scene.prisms.len() - 1)
+        pointer(mut m, .Move, p.x, p.y)
+        let .Some(.Building(f)) = m.hover else { assert false; return }
+        assert m.hovered_file() == .Some(f)
+        let (title, detail) = tooltip_lines(m, .Building(f))
+        assert title == strata.scrubber.ellipsize(m.timeline.files[f.to_u64()], 90)
+        assert detail.contains(" LOC · churn ")
+        assert m.stats.visible_buildings > 0
+
+        // Click it: building focus and selection.
+        pointer(mut m, .Down, p.x, p.y)
+        pointer(mut m, .Up, p.x, p.y)
+        assert m.focus == strata.lens.FocusState.Building(f)
+
+        // Click a nested district's open ground.
+        let .Some((dx, dy, d)) = district_point(m) else { assert false; return }
+        pointer(mut m, .Move, dx, dy)
+        assert m.hover == .Some(strata.iso.HitTarget.District(d))
+        let (dname, ddetail) = tooltip_lines(m, .District(d))
+        assert dname.ends_with("/") && ddetail.starts_with("district · ")
+        pointer(mut m, .Down, dx, dy)
+        pointer(mut m, .Up, dx, dy)
+        assert m.focus == strata.lens.FocusState.District(d)
+        assert m.selected_file() is .None
+
+        // Empty space clears focus; leaving the viewport clears hover.
+        pointer(mut m, .Down, 2.0, 2.0)
+        pointer(mut m, .Up, 2.0, 2.0)
+        assert m.focus == strata.lens.FocusState.None
+        assert m.hover is .None
+        pointer(mut m, .Move, p.x, p.y)
+        assert m.hover.is_some()
+        pointer(mut m, .Leave, 0.0, 0.0)
+        assert m.hover is .None
+
+        // Escape clears focus too.
+        pointer(mut m, .Down, p.x, p.y)
+        pointer(mut m, .Up, p.x, p.y)
+        assert m.focus is .Building(_)
+        let _ = send(mut m, Msg.ClearFocus)
+        assert m.focus == strata.lens.FocusState.None
+    }
+}
+
+test "pointer replies map raw viewport input" {
+    let rect = ui.Rect { x: 0.0, y: 48.0, w: 800.0, h: 600.0 }
+    let down = ui.InputEvent { kind: .Down { button: .Left, clicks: 1 }, x: 10.0, y: 20.0, rect, mods: ui.Mods {}, time_ns: 0 }
+    let .Send(.Pointer(pd)) = pointer_reply(down) else { assert false; return }
+    assert pd.kind == PointerKind.Down && pd.x == 10.0 && pd.y == 20.0 && pd.w == 800.0 && pd.h == 600.0
+    let right = ui.InputEvent { kind: .Down { button: .Right, clicks: 1 }, x: 1.0, y: 1.0, rect, mods: ui.Mods {}, time_ns: 0 }
+    assert pointer_reply(right) is .Pass
+    let wh = ui.InputEvent { kind: .Wheel { dx: 0.0, dy: -3.0, precise: true }, x: 1.0, y: 1.0, rect, mods: ui.Mods {}, time_ns: 0 }
+    let .Send(.Pointer(pw)) = pointer_reply(wh) else { assert false; return }
+    assert pw.kind == PointerKind.Wheel && pw.dy == -3.0
+    let focus = ui.InputEvent { kind: .Focus, x: 0.0, y: 0.0, rect, mods: ui.Mods {}, time_ns: 0 }
+    assert pointer_reply(focus) is .Pass
+}
+
+test "repository names and world sizes" {
+    assert repo_basename("/home/me/src/strata") == "strata"
+    assert repo_basename("/home/me/src/strata/") == "strata"
+    assert repo_basename("") == "."
+    assert world_size(0) == 160.0
+    assert world_size(10000) == 2400.0
+    assert world_size(std.u64.MAX) == 6000.0
+    let (vw, vh) = viewport_for(1000.0, 600.0)
+    assert vw == 1000.0 && vh == 600.0 - TOP_BAR_H - strata.scrubber.BAR_H
+}
