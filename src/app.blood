@@ -114,6 +114,8 @@ pub enum Msg {
     ClearFocus
     /// Re-fit the camera to the whole city.
     FitView
+    /// Toggle persistent co-change sky arcs.
+    ToggleArcs
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -184,6 +186,10 @@ pub struct Model {
     pub jump: strata.jump.Palette
     /// State of the right-hand file inspector drawer.
     pub inspector: strata.inspector.Inspector
+    /// Weighted co-change coupling graph over repository history.
+    pub coupling: strata.coupling.CouplingGraph
+    /// When true, show persistent co-change sky arcs even without hovering/selecting a building.
+    pub show_arcs: bool
     /// Tallest building anywhere in history, for camera fitting.
     priv max_height: f32
     priv scene_key: Option<SceneKey>
@@ -221,6 +227,7 @@ pub fn Model.new(
     }
     let files = timeline.file_count()
     let jump_index = strata.jump.JumpIndex.build(timeline, layout)
+    let coupling = strata.coupling.CouplingGraph.build(timeline)
     let m = Model {
         timeline,
         layout,
@@ -253,6 +260,8 @@ pub fn Model.new(
         jump_index,
         jump: strata.jump.Palette.new(),
         inspector: strata.inspector.Inspector.new(),
+        coupling,
+        show_arcs: false,
         max_height,
         scene_key: .None,
     }
@@ -316,6 +325,37 @@ pub fn Model.hovered_file(m: Model) -> Option<u32> {
 /// File id of the focused (selected) building, if any.
 pub fn Model.selected_file(m: Model) -> Option<u32> {
     if m.focus is .Building(f) { .Some(f) } else { .None }
+}
+
+/// Toggles persistent co-change sky arcs.
+pub fn Model.toggle_arcs(mut m: Model) {
+    m.show_arcs = !m.show_arcs
+}
+
+/// Active building file id driving hover/selection sky arcs (hover takes precedence over selection).
+pub fn Model.active_arc_file(m: Model) -> Option<u32> {
+    match m.hovered_file() {
+        .Some(f) => .Some(f)
+        .None => m.selected_file()
+    }
+}
+
+/// Computes the glowing sky arcs for the current camera and viewport.
+pub fn Model.active_arcs(
+    m: Model, cam: strata.iso.Camera, vw: f32, vh: f32,
+) -> Vec<strata.coupling.SkyArc> {
+    strata.coupling.build_active_arcs(
+        m.coupling,
+        m.timeline,
+        m.layout,
+        m.state,
+        cam,
+        vw,
+        vh,
+        m.active_arc_file(),
+        m.show_arcs,
+        strata.coupling.DEFAULT_TOP_K,
+    )
 }
 
 /// Render parameters for the current state at a `vw` x `vh` viewport.
@@ -667,6 +707,7 @@ pub fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             m.fit()
             m.cam_animate = true
         }
+        .ToggleArcs => m.toggle_arcs()
     }
     let _ = m.sync_scene()
 }
@@ -694,6 +735,7 @@ pub fn view(m: Model, mut v: ui.View<Msg>) {
             v.key(ui.KeyIn.Right, ui.Mods {}, Msg.Scrub(.StepForward))
             v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.ClearFocus)
             v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods {}, Msg.FitView)
+            v.key(ui.KeyIn.Char { ch: 'a' }, ui.Mods {}, Msg.ToggleArcs)
         }
         v.col("shell", ui.Box { h: .Fill }) { mut v =>
             draw_top_bar(m, mut v)
@@ -735,7 +777,13 @@ priv fn draw_top_bar(m: Model, mut v: ui.View<Msg>) {
         v.text_box("repo", m.repo_name, .Hug, .Hug, title_st)
         v.text_box("info", info, .Hug, .Hug, muted_st)
         v.spacer("gap", .Fill, .Fixed(1.0))
-        v.text_box("hint", "⌘K jump · drag to pan · scroll to zoom · click to focus · F to fit", .Hug, .Hug, muted_st)
+        v.text_box("hint", "⌘K jump · A arcs · F fit · drag to pan · scroll to zoom", .Hug, .Hug, muted_st)
+        let arcs_label = if m.show_arcs { "Arcs: On" } else { "Arcs" }
+        let arcs_style = ui.kit.ButtonStyle {
+            kind: if m.show_arcs { .Primary } else { .Secondary },
+            size: .Sm,
+        }
+        ui.kit.button(mut v, "arcs", arcs_label, arcs_style, .Dark, Msg.ToggleArcs)
         ui.kit.segments(mut v, "lens", LENS_LABELS, lens_index(m.lens), 220.0, .Dark, { i => Msg.SetLens(i) })
     }
 }
@@ -765,6 +813,15 @@ priv fn draw_viewport(m: Model, mut v: ui.View<Msg>, vw: f32, vh: f32) {
             v.tris(buf.tris)
         }
         if !m.jump.open {
+            let arcs = m.active_arcs(draw_cam, vw, vh)
+            if !arcs.is_empty() {
+                let arc_layer_st = v.style(ui.Style { blocks_input: false })
+                v.col("arc_layer", ui.Box { h: .Fill, style: arc_layer_st }) { mut v =>
+                    v.canvas("sky_arcs", ui.Size { w: vw, h: vh }) { mut c, _t =>
+                        let _ = strata.coupling.paint_arcs(mut c, arcs)
+                    }
+                }
+            }
             if m.hover is .Some(target) {
                 if !m.drag.pressed {
                     draw_tooltip(m, mut v, target, vw, vh)

@@ -1,0 +1,247 @@
+namespace strata.coupling
+
+// ---------------------------------------------------------------------------------------------
+// Synthetic fixtures
+// ---------------------------------------------------------------------------------------------
+
+priv fn mk_change(file_id: u32) -> strata.FileChange {
+    strata.FileChange {
+        kind: strata.ChangeKind.Modify,
+        file_id,
+        old_file_id: file_id,
+        lines: 50,
+        bytes: 1200,
+        lines_added: 5,
+        lines_deleted: 2,
+    }
+}
+
+priv fn mk_delta(commit_ix: u64, files: [u32]) -> strata.CommitDelta {
+    let changes: Vec<strata.FileChange> = Vec.with_capacity(files.len())
+    for f in files {
+        changes.push(mk_change(f))
+    }
+    strata.CommitDelta { commit_ix, author_id: 0, changes }
+}
+
+priv fn mk_layout_and_state(file_count: u64, live_mask: [bool]) -> (strata.layout.CityLayout, strata.CommitState) {
+    let paths: Vec<str> = Vec.with_capacity(file_count)
+    let peaks: Vec<strata.FilePeak> = Vec.with_capacity(file_count)
+    let entries: Vec<strata.FileEntry> = []
+    for i in 0..file_count {
+        paths.push("src/mod_${i}.blood")
+        peaks.push(strata.FilePeak { lines: 80 + i * 20, bytes: 2000 + i * 400 })
+        if i < live_mask.len() && live_mask[i] {
+            entries.push(strata.FileEntry {
+                file_id: i.to_u32(),
+                lines: 80 + i * 20,
+                bytes: 2000 + i * 400,
+                last_touched_commit: 0,
+                last_author_id: 0,
+                churn_count: 1,
+            })
+        }
+    }
+    let layout = strata.layout.build_layout_from_files(paths, peaks, 400.0, 400.0)
+    let state = strata.CommitState { commit_ix: 0, entries }
+    (layout, state)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Co-change weights, degrees, and bulk-commit filtering
+// ---------------------------------------------------------------------------------------------
+
+test "co-change edge weights, symmetry, and single-file commits" {
+    let deltas = [
+        mk_delta(0, [0u32, 1u32, 2u32]),       // (0,1)+1, (0,2)+1, (1,2)+1
+        mk_delta(1, [0u32, 1u32]),             // (0,1)+1 -> 2
+        mk_delta(2, [0u32, 1u32, 1u32]),       // duplicate 1 deduped -> (0,1)+1 -> 3
+        mk_delta(3, [2u32]),                   // single file -> ignored
+        mk_delta(4, [2u32, 3u32]),             // (2,3)+1
+    ]
+    let g = CouplingGraph.from_deltas(5, deltas, CouplingConfig.default())
+
+    assert g.file_count() == 5
+    assert g.edge_count() == 4
+    assert g.commits_used == 4
+    assert g.skipped_bulk_commits == 0
+    assert g.max_weight() == 3
+
+    assert g.edge_weight(0, 1) == 3
+    assert g.edge_weight(1, 0) == 3
+    assert g.edge_weight(0, 2) == 1
+    assert g.edge_weight(1, 2) == 1
+    assert g.edge_weight(2, 3) == 1
+    assert g.edge_weight(0, 3) == 0
+    assert g.edge_weight(0, 0) == 0
+    assert g.edge_weight(0, 99) == 0
+}
+
+test "bulk-commit filtering skips commits exceeding max_commit_files" {
+    let deltas = [
+        mk_delta(0, [0u32, 1u32]),                         // 2 files <= 3 -> kept
+        mk_delta(1, [0u32, 1u32, 2u32]),                   // 3 files <= 3 -> kept
+        mk_delta(2, [0u32, 1u32, 2u32, 3u32]),             // 4 files > 3  -> skipped!
+        mk_delta(3, [2u32, 3u32, 4u32, 5u32, 0u32]),       // 5 files > 3  -> skipped!
+    ]
+    let cfg = CouplingConfig { max_commit_files: 3, min_weight: 1 }
+    let g = CouplingGraph.from_deltas(6, deltas, cfg)
+
+    assert g.commits_used == 2
+    assert g.skipped_bulk_commits == 2
+    assert g.edge_weight(0, 1) == 2
+    assert g.edge_weight(0, 2) == 1
+    assert g.edge_weight(1, 2) == 1
+    // File 3, 4, 5 only appeared in bulk commits so they have no edges.
+    assert g.edge_weight(2, 3) == 0
+    assert g.coupling_degree(3) == 0
+    assert g.coupling_degree(4) == 0
+    assert g.coupling_degree(5) == 0
+}
+
+test "min_weight filters weak edges out of the graph" {
+    let deltas = [
+        mk_delta(0, [0u32, 1u32, 2u32]),
+        mk_delta(1, [0u32, 1u32]),
+    ]
+    let cfg = CouplingConfig { max_commit_files: 10, min_weight: 2 }
+    let g = CouplingGraph.from_deltas(3, deltas, cfg)
+
+    assert g.edge_count() == 1
+    assert g.edge_weight(0, 1) == 2
+    assert g.edge_weight(0, 2) == 0
+    assert g.coupling_degree(2) == 0
+}
+
+test "coupling degree, weighted degree, and normalized degree queries" {
+    let deltas = [
+        mk_delta(0, [0u32, 1u32]),
+        mk_delta(1, [0u32, 1u32]),
+        mk_delta(2, [0u32, 2u32]),
+        mk_delta(3, [0u32, 3u32]),
+    ]
+    let g = CouplingGraph.from_deltas(5, deltas, CouplingConfig.default())
+
+    // File 0 is coupled to 1 (w=2), 2 (w=1), 3 (w=1) -> degree 3, weighted 4.
+    assert g.coupling_degree(0) == 3
+    assert coupling_degree(g, 0) == 3
+    assert g.weighted_degree(0) == 4
+    assert weighted_degree(g, 0) == 4
+    assert g.max_weighted_degree() == 4
+    assert g.normalized_degree(0) == 1.0
+
+    // File 1 is coupled only to 0 (w=2) -> degree 1, weighted 2, normalized 0.5.
+    assert g.coupling_degree(1) == 1
+    assert g.weighted_degree(1) == 2
+    assert g.normalized_degree(1) == 0.5
+
+    // Isolated file 4 and out-of-range file 99 return 0.
+    assert g.coupling_degree(4) == 0
+    assert g.weighted_degree(4) == 0
+    assert g.normalized_degree(4) == 0.0
+    assert g.coupling_degree(99) == 0
+    assert g.weighted_degree(99) == 0
+    assert g.normalized_degree(99) == 0.0
+}
+
+test "top-K neighbor and pair extraction sorts by weight descending then file id ascending" {
+    let deltas = [
+        mk_delta(0, [0u32, 3u32]),
+        mk_delta(1, [0u32, 3u32]),
+        mk_delta(2, [0u32, 3u32]),     // (0,3) = 3
+        mk_delta(3, [0u32, 2u32]),
+        mk_delta(4, [0u32, 2u32]),     // (0,2) = 2
+        mk_delta(5, [0u32, 1u32]),
+        mk_delta(6, [0u32, 1u32]),     // (0,1) = 2 (ties with 2, 1 < 2 so 1 comes first)
+        mk_delta(7, [0u32, 4u32]),     // (0,4) = 1
+    ]
+    let g = CouplingGraph.from_deltas(5, deltas, CouplingConfig.default())
+
+    let top2 = g.top_neighbors(0, 2)
+    assert top2.len() == 2
+    assert top2[0] == CoupledNeighbor { file_id: 3, weight: 3 }
+    assert top2[1] == CoupledNeighbor { file_id: 1, weight: 2 }
+
+    let all = g.top_neighbors(0, 10)
+    assert all.len() == 4
+    assert all[0].file_id == 3 && all[0].weight == 3
+    assert all[1].file_id == 1 && all[1].weight == 2
+    assert all[2].file_id == 2 && all[2].weight == 2
+    assert all[3].file_id == 4 && all[3].weight == 1
+    assert g.top_neighbors(0, 0).is_empty()
+
+    let commit_pairs = g.top_pairs_for_commit(mk_delta(99, [0u32, 2u32, 3u32]), 2)
+    assert commit_pairs.len() == 2
+    assert commit_pairs[0] == CoupledPair { a: 0, b: 3, weight: 3 }
+    assert commit_pairs[1] == CoupledPair { a: 0, b: 2, weight: 2 }
+
+    let global_top = g.top_pairs(2)
+    assert global_top.len() == 2
+    assert global_top[0] == CoupledPair { a: 0, b: 3, weight: 3 }
+    assert global_top[1] == CoupledPair { a: 0, b: 1, weight: 2 }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Arc projection & CTX_STROKES budget enforcement
+// ---------------------------------------------------------------------------------------------
+
+test "sky arcs lift above roofs and skip dead files" {
+    let deltas = [
+        mk_delta(0, [0u32, 1u32, 2u32]),
+        mk_delta(1, [0u32, 1u32]),
+    ]
+    let g = CouplingGraph.from_deltas(3, deltas, CouplingConfig.default())
+    // File 2 is not live at this commit.
+    let (layout, state) = mk_layout_and_state(3, [true, true, false])
+    let cam = strata.iso.Camera.new(0.0, 0.0, 1.0)
+    let arcs = build_neighbor_arcs(g, 0, layout, state, cam, 1280.0, 720.0, 10)
+
+    assert arcs.len() == 1
+    let arc = arcs[0]
+    assert arc.from_file == 0 && arc.to_file == 1 && arc.weight == 2
+    assert arc.strength == 1.0
+    // In screen coordinates +y is down, so an elevated sky control point has smaller y than both roofs.
+    assert arc.ctrl.y < std.f32.min(arc.p0.y, arc.p1.y)
+}
+
+test "paint_arcs emits quad_bezier and pulse strokes and never exceeds CTX_STROKES" {
+    // Construct more arcs than MAX_ARCS to stress the CTX_STROKES cap.
+    let total = MAX_ARCS + 60
+    let arcs: Vec<SkyArc> = Vec.with_capacity(total)
+    for i in 0..total {
+        let fi = i.to_f32()
+        arcs.push(SkyArc {
+            from_file: 0,
+            to_file: (i + 1).to_u32(),
+            weight: 3,
+            strength: 0.75,
+            p0: ui.canvas.Pt.new(100.0 + fi, 300.0),
+            ctrl: ui.canvas.Pt.new(250.0 + fi, 120.0),
+            p1: ui.canvas.Pt.new(400.0 + fi, 320.0),
+        })
+    }
+
+    let ctx = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, 1280.0, 720.0), 0u64)
+    let painted = paint_arcs(mut ctx, arcs)
+
+    assert painted == MAX_ARCS
+    assert ctx.len() == MAX_ARCS * STROKES_PER_ARC
+    assert ctx.len() <= ui.canvas.CTX_STROKES
+    assert ctx.dropped() == 0
+}
+
+test "CouplingGraph builds cleanly from the Strata repository timeline" {
+    provide { std.sys.SystemFs } {
+        let t = strata.Timeline.load(".")?
+        let g = CouplingGraph.build(t)
+        assert g.file_count() == t.file_count()
+        assert g.edge_count() > 0
+        assert g.max_weight() >= 1
+        assert g.max_weighted_degree() >= 1
+        let top = g.top_pairs(5)
+        assert !top.is_empty()
+        for i in 1..top.len() {
+            assert top[i - 1].weight >= top[i].weight
+        }
+    }
+}
