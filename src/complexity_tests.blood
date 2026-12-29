@@ -1,0 +1,362 @@
+namespace strata.complexity
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+priv fn approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn entry(file_id: u32, lines: u64, last_touched: u64) -> strata.FileEntry {
+    strata.FileEntry {
+        file_id,
+        lines,
+        bytes: lines * 32,
+        last_touched_commit: last_touched,
+        last_author_id: 0,
+        churn_count: 1,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn render_animated_warm(
+    mut buf: strata.render.SceneBuffers,
+    layout: strata.layout.CityLayout,
+    state: strata.CommitState,
+    paths: [str],
+    params: strata.render.SceneParams,
+    factors: [f32],
+    anim: strata.render.BuildingAnimator,
+) -> strata.render.RenderStats {
+    strata.render.render_scene_animated(mut buf, layout, state, paths, params, factors, anim)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tree-Sitter AST complexity scoring
+// ---------------------------------------------------------------------------------------------
+
+test "tree_sitter block grammar loads and distinguishes flat vs deeply nested ASTs" {
+    let scorer = AstScorer.new()
+    assert scorer.is_ready()
+    assert supports_tree_sitter("src/render.blood")
+    assert supports_tree_sitter("src/lib.rs")
+    assert supports_tree_sitter("web/index.tsx")
+    assert supports_tree_sitter("config.json")
+    assert !supports_tree_sitter("scripts/run.py")
+    assert !supports_tree_sitter("README.md")
+    assert !supports_tree_sitter("Makefile")
+
+    let flat = "let a = 1\nlet b = 2\nlet c = 3\nlet d = 4\n"
+    let nested = "fn f(x: u64) {\n    if x > 0 {\n        for i in 0..x {\n            if i % 2 == 0 {\n                arr[i] = g(i + 1)\n            }\n        }\n    }\n}\n"
+
+    let m_flat = scorer.score("src/flat.blood", std.bytes.of_str(flat).view_of())
+    let m_nested = scorer.score("src/nested.blood", std.bytes.of_str(nested).view_of())
+
+    assert m_flat.method == ComplexityMethod.TreeSitter
+    assert m_nested.method == ComplexityMethod.TreeSitter
+    assert m_flat.max_depth == 1
+    assert m_nested.max_depth >= 5
+    assert m_nested.score > m_flat.score
+    assert m_nested.height_factor > m_flat.height_factor
+    assert m_flat.height_factor >= MIN_HEIGHT_FACTOR && m_flat.height_factor <= MAX_HEIGHT_FACTOR
+    assert m_nested.height_factor >= MIN_HEIGHT_FACTOR && m_nested.height_factor <= MAX_HEIGHT_FACTOR
+}
+
+test "tree_sitter ignores braces inside strings and line comments and handles malformed code" {
+    let scorer = AstScorer.new()
+    let commented = "let s = \"{{{{[[(( ))]]}}}}\"\n// {{{{{{ nested comment braces\nlet x = 42\n"
+    let m = scorer.score("src/comments.rs", std.bytes.of_str(commented).view_of())
+    assert m.method == ComplexityMethod.TreeSitter
+    assert m.max_depth == 1
+
+    // Unbalanced braces recover cleanly without panicking and produce finite bounded factors.
+    let malformed = "fn broken( { [ x\n"
+    let mb = scorer.score("src/broken.js", std.bytes.of_str(malformed).view_of())
+    assert mb.method == ComplexityMethod.TreeSitter
+    assert std.f32.is_finite(mb.score) && mb.score >= 0.0 && mb.score <= 1.0
+    assert mb.height_factor >= MIN_HEIGHT_FACTOR && mb.height_factor <= MAX_HEIGHT_FACTOR
+
+    // Empty and binary inputs return neutral LOC-only metrics.
+    let empty = scorer.score("src/empty.blood", [])
+    assert empty.method == ComplexityMethod.LocOnly && empty.height_factor == MIN_HEIGHT_FACTOR
+    let bin: Vec<u8> = [0u8, 1, 2, 3, 123, 125]
+    let mbin = scorer.score("src/data.blood", bin.view_of())
+    assert mbin.method == ComplexityMethod.LocOnly && mbin.height_factor == MIN_HEIGHT_FACTOR
+}
+
+// ---------------------------------------------------------------------------------------------
+// AST vs structural fallback parity
+// ---------------------------------------------------------------------------------------------
+
+test "structural fallback achieves depth and height-factor parity with tree_sitter" {
+    let scorer = AstScorer.new()
+
+    // Equivalent 4-level nesting in Rust (Tree-Sitter) and Python (structural fallback).
+    let rust_src = "fn solve(n: i32) -> i32 {\n    let mut total = 0;\n    for i in 0..n {\n        if i > 0 {\n            for j in 0..i {\n                total += j;\n            }\n        }\n    }\n    total\n}\n"
+    let py_src = "def solve(n):\n    total = 0\n    for i in range(n):\n        if i > 0:\n            for j in range(i):\n                total += j\n    return total\n"
+
+    let m_ast = scorer.score("src/solve.rs", std.bytes.of_str(rust_src).view_of())
+    let m_fb = scorer.score("src/solve.py", std.bytes.of_str(py_src).view_of())
+
+    assert m_ast.method == ComplexityMethod.TreeSitter
+    assert m_fb.method == ComplexityMethod.StructuralFallback
+    // Both capture multi-level nesting (>= 4) and produce comparable height factors within 0.25.
+    assert m_ast.max_depth >= 4 && m_fb.max_depth >= 4
+    assert approx(m_ast.height_factor, m_fb.height_factor, 0.25)
+
+    // Flat Python scores significantly lower than deeply nested Python.
+    let py_flat = "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\nf = 6\ng = 7\n"
+    let m_py_flat = scorer.score("src/flat.py", std.bytes.of_str(py_flat).view_of())
+    assert m_py_flat.method == ComplexityMethod.StructuralFallback
+    assert m_fb.max_depth > m_py_flat.max_depth
+    assert m_fb.score > m_py_flat.score
+    assert m_fb.height_factor > m_py_flat.height_factor
+
+    // Complexity-aware building height scales monotonically with height_factor.
+    let h_flat = building_height(100, 3000, m_py_flat.height_factor)
+    let h_deep = building_height(100, 3000, m_fb.height_factor)
+    assert h_deep > h_flat
+    assert building_height(100, 3000, 1.0) == strata.lens.building_height(100, 3000)
+}
+
+test "ComplexityCache lazily scores repo blobs and memoizes by git blob OID" {
+    provide { std.sys.SystemFs } {
+        let t = strata.Timeline.load(".")?
+        let head = t.head_ix()
+        let state = t.state_at(head)?
+        let cache = ComplexityCache.new(t.file_count())
+
+        let updated = cache.sync_commit(t, state)
+        assert updated > 0
+        assert cache.parse_count > 0
+        assert cache.max_factor > MIN_HEIGHT_FACTOR
+
+        // Re-syncing the same commit is a no-op.
+        let parses_after_head = cache.parse_count
+        assert cache.sync_commit(t, state) == 0
+        assert cache.parse_count == parses_after_head
+
+        // Seeking back and forth reuses cached OIDs for unchanged files.
+        if head > 0 {
+            let prev_state = t.state_at(head - 1)?
+            let _ = cache.sync_commit(t, prev_state)
+            let _ = cache.sync_commit(t, state)
+            assert cache.cache_hits > 0
+        }
+
+        // At least one .blood source file in this repo was scored via Tree-Sitter.
+        let saw_ts = false
+        for e in state.entries {
+            if cache.metrics_for(e.file_id) is .Some(m) {
+                if m.method == ComplexityMethod.TreeSitter && m.max_depth >= 2 {
+                    saw_ts = true
+                    break
+                }
+            }
+        }
+        assert saw_ts
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Spring convergence: rise, collapse, resize, and refactor burst decay
+// ---------------------------------------------------------------------------------------------
+
+test "building spring rises smoothly on file creation and converges to target" {
+    let paths: Vec<str> = ["src/a.blood", "src/b.blood"]
+    let factors: Vec<f32> = [1.0, 1.5]
+    let anim = strata.render.BuildingAnimator.new(2)
+
+    // Initial state: only file 0 exists.
+    let s0 = strata.CommitState { commit_ix: 0, entries: [entry(0, 80, 0)] }
+    anim.snap_to(s0, paths, factors, 1.0, .ChurnFire, strata.lens.DEFAULT_HEAT_DECAY)
+    assert !anim.is_animating()
+    assert anim.height_of(1) == 0.0
+
+    // Commit 1 adds file 1 with 120 lines and complexity factor 1.5.
+    let s1 = strata.CommitState { commit_ix: 1, entries: [entry(0, 80, 0), entry(1, 120, 1)] }
+    let expected = building_height(120, 120 * 32, 1.5)
+    let moving = anim.retarget(s1, [], paths, factors, 1.0, .ChurnFire, strata.lens.DEFAULT_HEAT_DECAY)
+    assert moving && anim.is_animating()
+    assert anim.height_of(1) == 0.0
+
+    // Step forward: height rises monotonically in early frames and converges within 2 seconds.
+    let _ = anim.step(strata.render.ANIM_DT)
+    let h_early = anim.height_of(1)
+    assert h_early > 0.0 && h_early < expected
+
+    let steps: u64 = 0
+    while anim.is_animating() && steps < 240 {
+        let _ = anim.step(strata.render.ANIM_DT)
+        assert anim.height_of(1) >= 0.0
+        steps += 1
+    }
+    assert !anim.is_animating()
+    assert steps < 240
+    assert approx(anim.height_of(1), expected, strata.render.HEIGHT_SETTLE_EPS)
+}
+
+test "building spring collapses cleanly on deletion without negative heights" {
+    let paths: Vec<str> = ["src/a.blood", "src/b.blood"]
+    let factors: Vec<f32> = [1.2, 1.4]
+    let peaks: Vec<strata.FilePeak> = [
+        strata.FilePeak { lines: 80, bytes: 2560 },
+        strata.FilePeak { lines: 150, bytes: 4800 },
+    ]
+    let layout = strata.layout.build_layout_from_files(paths, peaks, 200.0, 200.0)
+    let cam = strata.iso.Camera.default()
+    cam.center_on(100.0, 100.0)
+    let params = strata.render.SceneParams.new(cam, 1200.0, 800.0)
+    let buf = strata.render.SceneBuffers.with_capacity(2, 4)
+
+    let anim = strata.render.BuildingAnimator.new(2)
+    let s0 = strata.CommitState { commit_ix: 0, entries: [entry(0, 80, 0), entry(1, 150, 0)] }
+    anim.snap_to(s0, paths, factors, 1.0, .ChurnFire, strata.lens.DEFAULT_HEAT_DECAY)
+    let h0 = anim.height_of(1)
+    assert h0 > strata.lens.MIN_BUILDING_HEIGHT
+
+    // Commit 1 deletes file 1.
+    let s1 = strata.CommitState { commit_ix: 1, entries: [entry(0, 80, 0)] }
+    let moving = anim.retarget(s1, [], paths, factors, 1.0, .ChurnFire, strata.lens.DEFAULT_HEAT_DECAY)
+    assert moving
+
+    // Mid-collapse: still drawn as a shrinking prism (2 visible buildings).
+    let _ = anim.step(strata.render.ANIM_DT * 3.0)
+    let h_mid = anim.height_of(1)
+    assert h_mid > strata.render.COLLAPSE_VISIBLE_EPS && h_mid < h0
+    let stats_mid = strata.render.render_scene_animated(mut buf, layout, s1, paths, params, factors, anim)
+    assert stats_mid.visible_buildings == 2
+
+    // Step until settled: converges to 0.0 and disappears from rendered prisms.
+    let steps: u64 = 0
+    while anim.is_animating() && steps < 240 {
+        let _ = anim.step(strata.render.ANIM_DT)
+        assert anim.height_of(1) >= 0.0
+        steps += 1
+    }
+    assert !anim.is_animating()
+    assert anim.height_of(1) == 0.0
+    let stats_done = strata.render.render_scene_animated(mut buf, layout, s1, paths, params, factors, anim)
+    assert stats_done.visible_buildings == 1
+}
+
+test "major refactor triggers burst highlight that decays smoothly to zero" {
+    let paths: Vec<str> = ["src/core.blood", "src/tiny.blood"]
+    let factors: Vec<f32> = [1.3, 1.0]
+    let anim = strata.render.BuildingAnimator.new(2)
+
+    let s0 = strata.CommitState { commit_ix: 0, entries: [entry(0, 100, 0), entry(1, 100, 0)] }
+    anim.snap_to(s0, paths, factors, 1.0, .ChurnFire, strata.lens.DEFAULT_HEAT_DECAY)
+
+    // File 0 has a major refactor (60 added, 40 deleted); file 1 has a tiny 2-line edit.
+    let major = strata.FileChange {
+        kind: .Modify,
+        file_id: 0,
+        old_file_id: 0,
+        lines: 120,
+        bytes: 3840,
+        lines_added: 60,
+        lines_deleted: 40,
+    }
+    let minor = strata.FileChange {
+        kind: .Modify,
+        file_id: 1,
+        old_file_id: 1,
+        lines: 102,
+        bytes: 3264,
+        lines_added: 2,
+        lines_deleted: 0,
+    }
+    assert strata.render.refactor_burst_intensity(major, 100) >= 0.45
+    assert strata.render.refactor_burst_intensity(minor, 100) == 0.0
+
+    let s1 = strata.CommitState { commit_ix: 1, entries: [entry(0, 120, 1), entry(1, 102, 1)] }
+    let moving = anim.retarget(s1, [major, minor], paths, factors, 1.0, .ChurnFire, strata.lens.DEFAULT_HEAT_DECAY)
+    assert moving
+    let b0 = anim.burst_of(0)
+    assert b0 >= 0.45 && b0 <= 1.0
+    assert anim.burst_of(1) == 0.0
+
+    // Burst decays monotonically toward 0.0 and settles cleanly.
+    let prev = b0
+    let steps: u64 = 0
+    while anim.is_animating() && steps < 300 {
+        let _ = anim.step(strata.render.ANIM_DT)
+        let cur = anim.burst_of(0)
+        assert cur >= 0.0 && cur <= prev + 0.0001
+        prev = cur
+        steps += 1
+    }
+    assert !anim.is_animating()
+    assert anim.burst_of(0) == 0.0
+}
+
+test "warm render_scene_animated frames allocate nothing" {
+    let paths: Vec<str> = ["src/a.blood", "src/b.rs", "src/c.py", "README.md"]
+    let factors: Vec<f32> = [1.4, 1.6, 1.25, 1.0]
+    let peaks: Vec<strata.FilePeak> = [
+        strata.FilePeak { lines: 120, bytes: 3800 },
+        strata.FilePeak { lines: 240, bytes: 7600 },
+        strata.FilePeak { lines: 90, bytes: 2700 },
+        strata.FilePeak { lines: 40, bytes: 1200 },
+    ]
+    let layout = strata.layout.build_layout_from_files(paths, peaks, 300.0, 300.0)
+    let state = strata.CommitState {
+        commit_ix: 5,
+        entries: [entry(0, 120, 5), entry(1, 240, 3), entry(2, 90, 2), entry(3, 40, 0)],
+    }
+    let anim = strata.render.BuildingAnimator.new(4)
+    anim.snap_to(state, paths, factors, 1.0, .ChurnFire, strata.lens.DEFAULT_HEAT_DECAY)
+    anim.trigger_burst(0, 0.9)
+
+    let cam = strata.iso.Camera.default()
+    cam.center_on(150.0, 150.0)
+    let params = strata.render.SceneParams.new(cam, 1200.0, 800.0)
+    let buf = strata.render.SceneBuffers.with_capacity(4, 4)
+
+    // Warm up the depth order cache.
+    let first = strata.render.render_scene_animated(mut buf, layout, state, paths, params, factors, anim)
+    assert first.visible_buildings == 4
+
+    // Steady-state animated frame performs zero heap allocations.
+    let warm = render_animated_warm(mut buf, layout, state, paths, params, factors, anim)
+    assert warm == first
+}
+
+test "app loads complexity factors and steps AnimTick springs to convergence" {
+    provide { std.sys.SystemFs } {
+        let (vw, vh) = strata.app.viewport_for(strata.app.WINDOW_W, strata.app.WINDOW_H)
+        let m = strata.app.load(".", vw, vh)?
+        assert m.complexity.max_factor > MIN_HEIGHT_FACTOR
+        assert !m.anim.is_animating()
+
+        // Step back one commit to trigger building spring transitions.
+        let cmds = ui.Cmds.new<strata.app.Msg>()
+        strata.app.update(mut m, strata.app.Msg.Scrub(.StepBack), mut cmds)
+        let anim_gen: Option<u64> = .None
+        while cmds.pop() is .Some(eff) {
+            if eff is ui.Effect.After { msg: .AnimTick(g), .. } {
+                anim_gen = .Some(g)
+            }
+        }
+        if anim_gen is .Some(gen) {
+            // Stale tick generation does not advance or reschedule.
+            let stale_cmds = ui.Cmds.new<strata.app.Msg>()
+            let rev_before = m.anim.revision
+            strata.app.update(mut m, strata.app.Msg.AnimTick(gen + 999), mut stale_cmds)
+            assert m.anim.revision == rev_before
+            assert stale_cmds.len() == 0
+
+            // Drive live ticks until all building springs and bursts settle.
+            let steps: u64 = 0
+            while m.anim.is_animating() && steps < 300 {
+                let tick_cmds = ui.Cmds.new<strata.app.Msg>()
+                strata.app.update(mut m, strata.app.Msg.AnimTick(gen), mut tick_cmds)
+                steps += 1
+            }
+            assert !m.anim.is_animating()
+            assert steps < 300
+        }
+    }
+}

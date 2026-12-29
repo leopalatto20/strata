@@ -111,6 +111,8 @@ pub enum Msg {
     Scrub(strata.scrubber.ScrubMsg)
     Jump(strata.jump.JumpMsg)
     Inspector(strata.inspector.InspectorMsg)
+    /// Per-building spring height and refactor burst animation tick (generation-guarded).
+    AnimTick(u64)
     ClearFocus
     /// Re-fit the camera to the whole city.
     FitView
@@ -144,6 +146,7 @@ priv struct SceneKey {
     priv hovered: Option<u32>
     priv selected: Option<u32>
     priv commit_ix: u64
+    priv anim_rev: u64
 }
 
 /// App state for the desktop shell.
@@ -184,6 +187,12 @@ pub struct Model {
     pub jump: strata.jump.Palette
     /// State of the right-hand file inspector drawer.
     pub inspector: strata.inspector.Inspector
+    /// Lazy Tree-Sitter / structural complexity cache providing per-file height factors.
+    pub complexity: strata.complexity.ComplexityCache
+    /// Per-building spring height and refactor burst highlight animator.
+    pub anim: strata.render.BuildingAnimator
+    /// Generation counter for `Msg.AnimTick`.
+    priv anim_gen: u64
     /// Tallest building anywhere in history, for camera fitting.
     priv max_height: f32
     priv scene_key: Option<SceneKey>
@@ -196,7 +205,9 @@ pub fn load(
 ) -> Model needs { std.sys.Fs } fails { strata.IngestError, git.Error, std.sys.IoError } {
     let t = strata.Timeline.load(repo_path)?
     let fallback = repo_basename(repo_path)
-    Model.new(move t, fallback, viewport_w, viewport_h)?
+    let m = Model.new(move t, fallback, viewport_w, viewport_h)?
+    m.init_complexity()
+    m
 }
 
 /// Builds the model at `HEAD`: union layout, cached state, fitted camera and first frame.
@@ -253,12 +264,32 @@ pub fn Model.new(
         jump_index,
         jump: strata.jump.Palette.new(),
         inspector: strata.inspector.Inspector.new(),
+        complexity: strata.complexity.ComplexityCache.new(files),
+        anim: strata.render.BuildingAnimator.new(files),
+        anim_gen: 0,
         max_height,
         scene_key: .None,
     }
+    m.anim.snap_to(m.state, m.timeline.files, m.complexity.factors(), 1.0, m.lens, strata.lens.DEFAULT_HEAT_DECAY)
     m.fit()
     m.sync_scene()
     m
+}
+
+/// Scores initial HEAD complexity, snaps building heights to their complexity-adjusted values,
+/// and re-fits the camera so tall complex buildings remain framed in the viewport.
+pub fn Model.init_complexity(mut m: Model) needs { std.sys.Fs } {
+    let _ = m.complexity.sync_commit(m.timeline, m.state)
+    let max_h: f32 = strata.lens.MIN_BUILDING_HEIGHT
+    for i in 0..m.timeline.peaks.len() {
+        let p = m.timeline.peaks[i]
+        let f = m.complexity.factor_for(i.to_u32())
+        max_h = std.f32.max(max_h, strata.complexity.building_height(p.lines, p.bytes, f))
+    }
+    m.max_height = max_h
+    m.anim.snap_to(m.state, m.timeline.files, m.complexity.factors(), 1.0, m.lens, strata.lens.DEFAULT_HEAT_DECAY)
+    m.fit()
+    let _ = m.sync_scene()
 }
 
 /// The city viewport size for a window of `win_w` x `win_h` points.
@@ -350,6 +381,7 @@ priv fn Model.key(m: Model) -> SceneKey {
         hovered: m.hovered_file(),
         selected: m.selected_file(),
         commit_ix: m.state.commit_ix,
+        anim_rev: m.anim.revision,
     }
 }
 
@@ -363,12 +395,15 @@ pub fn Model.sync_scene(mut m: Model) -> bool {
         }
     }
     let params = m.scene_params(m.viewport_w, m.viewport_h)
-    m.stats = strata.render.render_scene(mut m.scene, m.layout, m.state, m.timeline.files, params)
+    m.stats = strata.render.render_scene_animated(
+        mut m.scene, m.layout, m.state, m.timeline.files, params, m.complexity.factors(), m.anim,
+    )
     m.scene_key = .Some(key)
     true
 }
 
-/// Reloads `state` for `playback.commit_ix`. Returns whether it changed.
+/// Reloads `state` for `playback.commit_ix`, lazily updates complexity factors, and retargets
+/// per-building height springs and refactor burst highlights. Returns whether the commit changed.
 pub fn Model.load_commit(mut m: Model) -> bool needs { std.sys.Fs } {
     let ix = m.playback.commit_ix
     if ix == m.state.commit_ix {
@@ -379,6 +414,15 @@ pub fn Model.load_commit(mut m: Model) -> bool needs { std.sys.Fs } {
         strata.IngestError.CommitOutOfRange { .. } | strata.IngestError.ZeroStride | strata.IngestError.UnbornHead => return false,
     }
     m.state = next
+    let _ = m.complexity.sync_commit(m.timeline, m.state)
+    let changes: [strata.FileChange] = if ix < m.timeline.deltas.len() {
+        m.timeline.deltas[ix].changes.view_of()
+    } else {
+        []
+    }
+    let _ = m.anim.retarget(
+        m.state, changes, m.timeline.files, m.complexity.factors(), 1.0, m.lens, strata.lens.DEFAULT_HEAT_DECAY,
+    )
     if m.inspector.is_open() {
         m.inspector.sync_commit(m.timeline, m.layout, m.state)
     }
@@ -469,13 +513,14 @@ pub fn Model.fly_to(mut m: Model, target: strata.iso.Camera) {
 /// Focuses `file_id` and smoothly flies the camera to frame its building lot.
 pub fn Model.fly_to_file(mut m: Model, file_id: u32) -> bool needs { std.sys.Fs } {
     let .Some(lot) = m.layout.lot_for(file_id) else { return false }
+    let factor = m.complexity.factor_for(file_id)
     let height: f32 = match entry_for(m.state, file_id) {
-        .Some(e) => strata.lens.building_height(e.lines, e.bytes)
+        .Some(e) => strata.complexity.building_height(e.lines, e.bytes, factor)
         .None => {
             let fid = file_id.to_u64()
             if fid < m.timeline.peaks.len() {
                 let p = m.timeline.peaks[fid]
-                strata.lens.building_height(p.lines, p.bytes)
+                strata.complexity.building_height(p.lines, p.bytes, factor)
             } else {
                 strata.lens.MIN_BUILDING_HEIGHT
             }
@@ -606,6 +651,13 @@ priv fn schedule_hud_sync(mut m: Model, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
+priv fn schedule_anim_sync(mut m: Model, mut cmds: ui.Cmds<Msg>) {
+    if m.anim.is_animating() {
+        m.anim_gen += 1
+        cmds.after(std.time.millis(strata.render.ANIM_TICK_MS.to_i64()), Msg.AnimTick(m.anim_gen))
+    }
+}
+
 /// Applies one message (the `on` callback of the desktop runner).
 pub fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
     match move msg {
@@ -624,6 +676,7 @@ pub fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                 }
                 if out.moved && m.load_commit() {
                     schedule_hud_sync(mut m, mut cmds)
+                    schedule_anim_sync(mut m, mut cmds)
                     if m.hover.is_some() && !m.drag.pressed {
                         // Buildings come and go between commits: re-pick what is under the pointer.
                         m.hover_at(m.hover_x, m.hover_y)
@@ -638,6 +691,7 @@ pub fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
                 m.apply_jump(target)
                 if m.state.commit_ix != before_ix {
                     schedule_hud_sync(mut m, mut cmds)
+                    schedule_anim_sync(mut m, mut cmds)
                 }
             }
             if out.focus_input {
@@ -656,7 +710,13 @@ pub fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.s
             .JumpCommit(commit_ix) => {
                 if m.jump_to_commit(commit_ix) {
                     schedule_hud_sync(mut m, mut cmds)
+                    schedule_anim_sync(mut m, mut cmds)
                 }
+            }
+        }
+        .AnimTick(gen) => {
+            if gen == m.anim_gen && m.anim.step(strata.render.ANIM_DT) {
+                cmds.after(std.time.millis(strata.render.ANIM_TICK_MS.to_i64()), Msg.AnimTick(gen))
             }
         }
         .ClearFocus => {
@@ -761,7 +821,9 @@ priv fn draw_viewport(m: Model, mut v: ui.View<Msg>, vw: f32, vh: f32) {
             // Resized since the last pointer event, or camera is mid-spring fly-to.
             let buf = strata.render.SceneBuffers.new()
             let params = m.scene_params_with_cam(draw_cam, vw, vh)
-            let _ = strata.render.render_scene(mut buf, m.layout, m.state, m.timeline.files, params)
+            let _ = strata.render.render_scene_animated(
+                mut buf, m.layout, m.state, m.timeline.files, params, m.complexity.factors(), m.anim,
+            )
             v.tris(buf.tris)
         }
         if !m.jump.open {
