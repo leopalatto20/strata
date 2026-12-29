@@ -1,0 +1,354 @@
+namespace strata.inspector
+
+// ---------------------------------------------------------------------------------------------
+// Helpers & Fixtures
+// ---------------------------------------------------------------------------------------------
+
+priv fn app_fixture() -> strata.app.Model needs { std.sys.Fs } fails { strata.IngestError, git.Error, std.sys.IoError } {
+    let (vw, vh) = strata.app.viewport_for(strata.app.WINDOW_W, strata.app.WINDOW_H)
+    strata.app.load(".", vw, vh)?
+}
+
+priv fn scene_on(
+    mut m: strata.app.Model, move msg: strata.app.Msg, move cmds: ui.Cmds<strata.app.Msg>,
+) -> ui.Cmds<strata.app.Msg> needs { std.sys.Fs } {
+    let c = move cmds
+    strata.app.update(mut m, move msg, mut c)
+    c
+}
+
+priv fn send(mut m: strata.app.Model, move msg: strata.app.Msg) -> ui.Cmds<strata.app.Msg> needs { std.sys.Fs } {
+    let cmds = ui.Cmds.new<strata.app.Msg>()
+    strata.app.update(mut m, move msg, mut cmds)
+    cmds
+}
+
+/// Center of the roof of the `k`-th rendered building, in viewport points.
+priv fn roof_center(m: strata.app.Model, k: u64) -> strata.iso.Vec2 {
+    let faces = strata.iso.project_prism_faces(m.cam, m.viewport_w, m.viewport_h, m.scene.prisms[k])
+    let q = faces.top
+    strata.iso.Vec2 { x: (q.a.x + q.b.x + q.c.x + q.d.x) * 0.25, y: (q.a.y + q.b.y + q.c.y + q.d.y) * 0.25 }
+}
+
+/// Center of a laid-out UI node by its `ui.Id` in `w.slab.shown`.
+priv fn node_center(w: ui.Scene<strata.app.Msg>, id: ui.Id) -> Option<(f32, f32)> {
+    let .Some(ix) = w.slab.shown.find(id) else { return .None }
+    let r = w.slab.shown.presented[ix]
+    .Some((r.x + r.w * 0.5, r.y + r.h * 0.5))
+}
+
+/// Finds a `.blood` file in `m.timeline` that was touched by at least 2 commits (so we can
+/// test history-dot jumping and syntax-highlighted diffs on real repository commits).
+priv fn find_multi_commit_blood_file(m: strata.app.Model) -> Option<u32> {
+    for i in 0..m.timeline.files.len() {
+        let p = m.timeline.files[i]
+        if p.ends_with(".blood") {
+            let dots = file_history_dots(m.timeline, i.to_u32())
+            if dots.len() >= 2 {
+                return .Some(i.to_u32())
+            }
+        }
+    }
+    // Fallback: any file with >= 2 commits.
+    for i in 0..m.timeline.files.len() {
+        let dots = file_history_dots(m.timeline, i.to_u32())
+        if dots.len() >= 2 {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure Helpers
+// ---------------------------------------------------------------------------------------------
+
+test "format_bytes formats bytes, kilobytes and megabytes" {
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(842) == "842 B"
+    assert format_bytes(1024) == "1.0 KB"
+    assert format_bytes(1536) == "1.5 KB"
+    assert format_bytes(1048576) == "1.0 MB"
+}
+
+test "visible_dot_indices windows long histories while keeping the active commit visible" {
+    let dots: Vec<HistoryDot> = []
+    for i in 0..40 {
+        dots.push(HistoryDot {
+            commit_ix: i * 2,
+            short_sha: "abc$i",
+            date: "2026-01-01 00:00 UTC",
+            author_id: 0,
+            author: "Ada",
+            summary: "commit $i",
+            kind: .Modify,
+            lines_added: 1,
+            lines_deleted: 0,
+        })
+    }
+    let win = visible_dot_indices(dots.view_of(), .Some(10), 10)
+    assert win.len() == 10
+    assert win.contains(5)
+    assert effective_diff_commit(dots.view_of(), 11) == .Some(10)
+    assert effective_diff_commit(dots.view_of(), 10) == .Some(10)
+
+    let empty_dots: Vec<HistoryDot> = []
+    assert visible_dot_indices(empty_dots.view_of(), .None, 10).is_empty()
+    assert effective_diff_commit(empty_dots.view_of(), 5) is .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Headless Drawer Open / Close & Modal Precedence
+// ---------------------------------------------------------------------------------------------
+
+test "headless clicking a building opens the right inspector drawer and close button / Esc dismisses it" {
+    provide { std.sys.SystemFs } {
+        let m = app_fixture()?
+        assert !m.inspector.is_open()
+        assert m.inspector.diff_computes == 0
+
+        let w = ui.Scene.open<strata.app.Msg>(256, strata.app.WINDOW_W, strata.app.WINDOW_H)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let fake = ui.FakeShell {}
+
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, strata.app.view)
+        let panel_id = ui.key("root").child("inspector").child("layer").child("panel")
+        assert w.slab.shown.find(panel_id) is .None
+
+        // Click a building roof in the viewport.
+        let p = roof_center(m, 0)
+        let expected = m.hit(p.x, p.y)
+        let .Some(.Building(fid)) = expected else { assert false; return }
+        w.input_with(mut m, ui.Input.Down { x: p.x, y: p.y + strata.app.TOP_BAR_H }, strata.app.view, scene_on)
+        w.input_with(mut m, ui.Input.Up { x: p.x, y: p.y + strata.app.TOP_BAR_H }, strata.app.view, scene_on)
+
+        assert m.inspector.is_open()
+        assert m.inspector.file_id == .Some(fid)
+        let .Some(metrics) = m.inspector.metrics else { assert false; return }
+        assert metrics.path == m.timeline.files[fid.to_u64()]
+        assert metrics.present
+        assert metrics.total_file_commits >= 1
+        assert !metrics.primary_author.is_empty()
+
+        // Render into both Window.headless(.Dark) and FakeShell.
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, strata.app.view)
+        let .Some(panel_ix) = w.slab.shown.find(panel_id) else { assert false; return }
+        assert w.slab.shown.style[panel_ix].overlay && w.slab.shown.style[panel_ix].blocks_input
+        assert sh.core.fb.quads.len() > 0 && sh.core.fb.runs.len() > 0
+
+        let w_fake = ui.Scene.open<strata.app.Msg>(256, strata.app.WINDOW_W, strata.app.WINDOW_H)
+        w_fake.prefer(.Instant)
+        let _ = w_fake.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+        assert fake.presented > 0 && fake.quads > 0
+
+        // Click the drawer's Close button.
+        let close_id = panel_id.child("header").child("title_row").child("close")
+        let .Some((cx, cy)) = node_center(w, close_id) else { assert false; return }
+        w.input_with(mut m, ui.Input.Down { x: cx, y: cy }, strata.app.view, scene_on)
+        w.input_with(mut m, ui.Input.Up { x: cx, y: cy }, strata.app.view, scene_on)
+        assert !m.inspector.is_open()
+        assert m.focus == strata.lens.FocusState.None
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, strata.app.view)
+
+        // Re-open, open Cmd+K over it, and verify Esc closes Cmd+K first while keeping inspector open.
+        w.input_with(mut m, ui.Input.Down { x: p.x, y: p.y + strata.app.TOP_BAR_H }, strata.app.view, scene_on)
+        w.input_with(mut m, ui.Input.Up { x: p.x, y: p.y + strata.app.TOP_BAR_H }, strata.app.view, scene_on)
+        assert m.inspector.is_open()
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, strata.app.view)
+
+        w.input_with(mut m, ui.Input.Key { key: .Char { ch: 'k' }, mods: ui.Mods { cmd: true } }, strata.app.view, scene_on)
+        assert m.jump.open && m.inspector.is_open()
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, strata.app.view)
+
+        // First Esc closes Cmd+K only.
+        w.input_with(mut m, ui.Input.Key { key: .Escape }, strata.app.view, scene_on)
+        assert !m.jump.open && m.inspector.is_open()
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, strata.app.view)
+
+        // Second Esc closes the inspector drawer and clears focus.
+        w.input_with(mut m, ui.Input.Key { key: .Escape }, strata.app.view, scene_on)
+        assert !m.inspector.is_open() && m.focus == strata.lens.FocusState.None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Headless History-Dot Click & Time-Accurate Metrics
+// ---------------------------------------------------------------------------------------------
+
+test "headless clicking a commit-history dot jumps the timeline scrubber and updates metrics and diff" {
+    provide { std.sys.SystemFs } {
+        let m = app_fixture()?
+        let .Some(fid) = find_multi_commit_blood_file(m) else { assert false; return }
+
+        assert m.fly_to_file(fid)
+        assert m.inspector.is_open()
+        assert m.inspector.dots.len() >= 2
+
+        let target_dot = m.inspector.dots[0]
+        assert target_dot.commit_ix < m.state.commit_ix
+
+        let w = ui.Scene.open<strata.app.Msg>(256, strata.app.WINDOW_W, strata.app.WINDOW_H)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, strata.app.view)
+
+        // Locate the first visible dot (which corresponds to `dots[shown[0]]`).
+        let shown = visible_dot_indices(m.inspector.dots.view_of(), m.inspector.diff_commit_ix, MAX_VISIBLE_DOTS)
+        let first_shown_ix = shown[0]
+        let target_commit_ix = m.inspector.dots[first_shown_ix].commit_ix
+        let dot0_id = ui.key("root")
+            .child("inspector")
+            .child("layer")
+            .child("panel")
+            .child("history")
+            .child("dots")
+            .index(0)
+        let .Some((dx, dy)) = node_center(w, dot0_id) else { assert false; return }
+
+        w.input_with(mut m, ui.Input.Down { x: dx, y: dy }, strata.app.view, scene_on)
+        w.input_with(mut m, ui.Input.Up { x: dx, y: dy }, strata.app.view, scene_on)
+
+        assert m.playback.commit_ix == target_commit_ix
+        assert m.state.commit_ix == target_commit_ix
+        assert m.inspector.diff_commit_ix == .Some(target_commit_ix)
+        assert m.inspector.diff_is_exact
+        let .Some(metrics) = m.inspector.metrics else { assert false; return }
+        assert metrics.commits_to_date == first_shown_ix + 1
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Syntax-Highlighted Diff Rendering & Lazy Caching
+// ---------------------------------------------------------------------------------------------
+
+test "headless syntax-highlighted diff renders colored token runs and caches diffs across redraws and pans" {
+    provide { std.sys.SystemFs } {
+        let m = app_fixture()?
+        let .Some(fid) = find_multi_commit_blood_file(m) else { assert false; return }
+
+        assert m.inspector.diff_computes == 0
+        assert m.fly_to_file(fid)
+        let first_computes = m.inspector.diff_computes
+        assert first_computes == 1
+        assert m.inspector.cache_len() == 1
+
+        // Verify the cached diff has real syntax-highlighted hunks.
+        let has_hunks = false
+        if m.inspector.current_diff() is .Some(.Loaded(d)) {
+            assert !d.is_binary && !d.is_too_large
+            has_hunks = !d.hunks.is_empty() && d.total_lines() > 0
+        }
+        assert has_hunks
+
+        // Render headless into Window.headless(.Dark) and FakeShell.
+        let w = ui.Scene.open<strata.app.Msg>(256, strata.app.WINDOW_W, strata.app.WINDOW_H)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, strata.app.view)
+
+        let scroll_id = ui.key("root")
+            .child("inspector")
+            .child("layer")
+            .child("panel")
+            .child("diff_section")
+            .child("diff_scroll")
+        assert w.slab.shown.find(scroll_id).is_some()
+        assert sh.core.fb.runs.len() > 20
+
+        let w_fake = ui.Scene.open<strata.app.Msg>(256, strata.app.WINDOW_W, strata.app.WINDOW_H)
+        w_fake.prefer(.Instant)
+        let fake = ui.FakeShell {}
+        let _ = w_fake.step_with(m, mut fake, ui.OutlineText {}, strata.app.view)
+        assert fake.presented > 0 && fake.quads > 0
+
+        // Unrelated camera pan, zoom, hover, lens switch, and redraws never recompute the diff.
+        let _ = send(mut m, strata.app.Msg.SetLens(1))
+        let _ = send(mut m, strata.app.Msg.Pointer(strata.app.Pointer {
+            kind: .Move, x: 100.0, y: 100.0, w: m.viewport_w, h: m.viewport_h, dy: 0.0,
+        }))
+        let _ = send(mut m, strata.app.Msg.Pointer(strata.app.Pointer {
+            kind: .Wheel, x: 200.0, y: 200.0, w: m.viewport_w, h: m.viewport_h, dy: -60.0,
+        }))
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, strata.app.view)
+        assert m.inspector.diff_computes == first_computes
+
+        // Jump to an earlier history dot -> computes once; jump back -> cache hit (no recompute).
+        let orig_ix = m.state.commit_ix
+        let earlier_ix = m.inspector.dots[0].commit_ix
+        if earlier_ix != orig_ix {
+            let _ = send(mut m, strata.app.Msg.Inspector(.JumpCommit(earlier_ix)))
+            assert m.inspector.diff_computes == first_computes + 1
+            let _ = send(mut m, strata.app.Msg.Inspector(.JumpCommit(orig_ix)))
+            assert m.inspector.diff_computes == first_computes + 1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rolling-Number Odometer HUD Updates
+// ---------------------------------------------------------------------------------------------
+
+test "bottom HUD rolling-number odometers render headless and animate smoothly on commit changes" {
+    provide { std.sys.SystemFs } {
+        let m = app_fixture()?
+        let head_hud = strata.scrubber.hud_for(m.timeline, m.state, strata.lens.DEFAULT_HEAT_DECAY)
+        assert m.hud_odometers.files.target() == head_hud.live_files
+        assert m.hud_odometers.loc.target() == head_hud.total_loc
+        assert m.hud_odometers.hot.target() == head_hud.hot_files
+        assert !m.hud_odometers.is_moving()
+
+        let w = ui.Scene.open<strata.app.Msg>(256, strata.app.WINDOW_W, strata.app.WINDOW_H)
+        w.prefer(.Instant)
+        let sh = ui.Window.headless(.Dark)
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, strata.app.view)
+
+        let stats_id = ui.key("root")
+            .child("shell")
+            .child("timeline")
+            .child("bar")
+            .child("controls")
+            .child("stats")
+        assert w.slab.shown.find(stats_id.child("files_num")).is_some()
+        assert w.slab.shown.find(stats_id.child("loc_num")).is_some()
+        assert w.slab.shown.find(stats_id.child("hot_num")).is_some()
+
+        // Jump to commit 0 (root commit has different file/LOC/hot counts than HEAD).
+        let cmds = send(mut m, strata.app.Msg.Scrub(.Drag { phase: .Start, frac: 0.0 }))
+        assert m.state.commit_ix == 0
+        let root_hud = strata.scrubber.hud_for(m.timeline, m.state, strata.lens.DEFAULT_HEAT_DECAY)
+        assert m.hud_odometers.files.target() == root_hud.live_files
+        assert m.hud_odometers.loc.target() == root_hud.total_loc
+        assert m.hud_odometers.hot.target() == root_hud.hot_files
+
+        let changed = root_hud.live_files != head_hud.live_files
+            || root_hud.total_loc != head_hud.total_loc
+            || root_hud.hot_files != head_hud.hot_files
+        assert changed
+        assert m.hud_odometers.is_moving()
+
+        // Verify a HudTick was scheduled and stale generations are ignored.
+        let gen: Option<u64> = .None
+        while cmds.pop() is .Some(eff) {
+            if eff is ui.Effect.After { msg: .Scrub(.HudTick(g)), .. } {
+                gen = .Some(g)
+            }
+        }
+        let .Some(active_gen) = gen else { assert false; return }
+        assert m.hud_odometers.tick(active_gen + 99) is .None
+
+        // Render mid-animation frame and drive ticks until all wheels settle.
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, strata.app.view)
+        assert sh.core.fb.runs.len() > 0
+
+        let steps: u64 = 0
+        while m.hud_odometers.is_moving() && steps < 200 {
+            let _ = send(mut m, strata.app.Msg.Scrub(.HudTick(active_gen)))
+            steps += 1
+        }
+        assert !m.hud_odometers.is_moving() && steps > 0
+        assert m.hud_odometers.files.label() == "${root_hud.live_files}"
+        assert m.hud_odometers.loc.label() == "${root_hud.total_loc}"
+        assert m.hud_odometers.hot.label() == "${root_hud.hot_files}"
+    }
+}

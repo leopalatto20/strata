@@ -1,0 +1,976 @@
+namespace strata.inspector
+
+// Slide-in right-hand file inspector drawer.
+//
+// Opens when a building is selected, displaying time-accurate file metrics at the current
+// commit (path, district, LOC/bytes, churn count, primary author), a clickable commit-history
+// dot timeline that jumps the scrubber to any commit touching the file, and a scrollable
+// syntax-highlighted historical diff viewer backed by `strata.history_diff`.
+//
+// Diffs are loaded lazily on demand through a reused `git.object.Store` and cached by
+// `(file_id, commit_ix)` so redraws, camera pans/zooms, hovers, and revisits never recompute.
+
+/// Preferred drawer width, in points.
+pub const DRAWER_W: f32 = 420.0
+
+/// Minimum margin left for the city viewport when the window is narrow.
+priv const MIN_VIEWPORT_MARGIN: f32 = 40.0
+
+/// Maximum number of history dots shown at once in the dot timeline strip.
+pub const MAX_VISIBLE_DOTS: u64 = 24
+
+/// Maximum number of diff lines rendered inside the scroll container to keep frames snappy.
+pub const MAX_RENDERED_DIFF_LINES: u64 = 400
+
+/// Longest file path shown in the drawer subtitle, in bytes.
+priv const MAX_PATH_BYTES: u64 = 54
+
+/// Longest commit summary shown under the dot timeline, in bytes.
+priv const MAX_DOT_SUMMARY_BYTES: u64 = 52
+
+/// Slide-in spring for the drawer panel.
+pub const DRAWER_SPRING: motion.Token = motion.Token {
+    enter: motion.Spring { duration: 0.28, bounce: 0.0 },
+    exit: motion.Spring { duration: 0.22, bounce: 0.0 },
+}
+
+priv const PANEL_BG: u32 = 0x141820
+priv const PANEL_BORDER: u32 = 0x28303E
+priv const CARD_BG: u32 = 0x1A1F29
+priv const CARD_BORDER: u32 = 0x262D3B
+priv const DIVIDER_RGB: u32 = 0x232833
+priv const DIFF_BG: u32 = 0x0D1016
+priv const HUNK_BG: u32 = 0x162030
+priv const ADD_LINE_BG: u32 = 0x12261E
+priv const DEL_LINE_BG: u32 = 0x2A1619
+priv const TEXT_MAIN: u32 = 0xE6E9EF
+priv const TEXT_MUTED: u32 = 0x8A93A3
+priv const TEXT_DIM: u32 = 0x5C6575
+priv const ACCENT_AMBER: u32 = 0xF2A93B
+priv const ACCENT_GREEN: u32 = 0x3FB950
+priv const ACCENT_RED: u32 = 0xF85149
+priv const ACCENT_BLUE: u32 = 0x58A6FF
+priv const HUNK_TEXT: u32 = 0x79C0FF
+priv const ADD_SIGN: u32 = 0x7EE787
+priv const DEL_SIGN: u32 = 0xFFA198
+
+// ---------------------------------------------------------------------------------------------
+// Messages & Data Types
+// ---------------------------------------------------------------------------------------------
+
+/// Messages emitted by the inspector drawer.
+@derive(Copy, Eq, Show)
+pub enum InspectorMsg {
+    Close
+    /// Jump the timeline scrubber directly to `commit_ix`.
+    JumpCommit(u64)
+}
+
+/// One commit in the inspected file's history, rendered as a clickable dot.
+@derive(Eq, Show)
+pub struct HistoryDot {
+    pub commit_ix: u64
+    pub short_sha: str
+    pub date: str
+    pub author_id: u32
+    pub author: str
+    pub summary: str
+    pub kind: strata.ChangeKind
+    pub lines_added: u64
+    pub lines_deleted: u64
+}
+
+/// Time-accurate metrics for one file at a specific commit.
+@derive(Eq, Show)
+pub struct FileMetrics {
+    pub file_id: u32
+    pub path: str
+    pub basename: str
+    pub district: str
+    pub present: bool
+    pub lines: u64
+    pub bytes: u64
+    pub churn_count: u64
+    pub primary_author: str
+    pub primary_author_commits: u64
+    pub commits_to_date: u64
+    pub total_file_commits: u64
+    pub last_touched_commit: Option<u64>
+    pub is_hot: bool
+}
+
+/// Cache key for lazily loaded historical diffs.
+@derive(Copy, Eq, Hash, Show)
+pub struct DiffKey {
+    pub file_id: u32
+    pub commit_ix: u64
+}
+
+/// Cached outcome of computing a historical diff for `(file_id, commit_ix)`.
+pub enum DiffEntry {
+    Loaded(strata.history_diff.HistoricalDiff)
+    Unavailable(str)
+}
+
+/// State of the right-hand file inspector drawer.
+pub struct Inspector {
+    /// Whether the drawer is currently open.
+    pub open: bool
+    /// Inspected file id when open (retained on close for reference until next open).
+    pub file_id: Option<u32>
+    /// Time-accurate metrics for the inspected file at the current commit.
+    pub metrics: Option<FileMetrics>
+    /// Chronological list of commits that touched `file_id`.
+    pub dots: Vec<HistoryDot>
+    /// Commit index whose diff is currently displayed (the current commit if it touched the
+    /// file, otherwise the most recent touch at or before the current commit).
+    pub diff_commit_ix: Option<u64>
+    /// Whether `diff_commit_ix` equals the current timeline commit index.
+    pub diff_is_exact: bool
+    /// Current commit index last synced to the inspector.
+    pub current_commit_ix: u64
+    /// Count of actual `history_diff.compute` calls performed (for lazy-load verification).
+    pub diff_computes: u64
+    /// Cached diffs keyed by `(file_id, commit_ix)`.
+    priv cache: Map<DiffKey, DiffEntry>
+    /// Lazily opened Git object store reused across diff lookups.
+    priv store: Option<git.object.Store>
+    /// File id for which `dots` was built.
+    priv dots_file_id: Option<u32>
+}
+
+/// Creates a closed inspector with an empty diff cache.
+pub fn Inspector.new() -> Inspector {
+    Inspector {
+        open: false,
+        file_id: .None,
+        metrics: .None,
+        dots: [],
+        diff_commit_ix: .None,
+        diff_is_exact: false,
+        current_commit_ix: 0,
+        diff_computes: 0,
+        cache: Map.new(),
+        store: .None,
+        dots_file_id: .None,
+    }
+}
+
+/// Whether the inspector drawer is open.
+pub fn Inspector.is_open(insp: Inspector) -> bool {
+    insp.open && insp.file_id.is_some()
+}
+
+/// Number of cached `(file_id, commit_ix)` diff entries.
+pub fn Inspector.cache_len(insp: Inspector) -> u64 {
+    insp.cache.len()
+}
+
+/// Closes the drawer while preserving the diff cache and object store for future opens.
+pub fn Inspector.close(mut insp: Inspector) {
+    insp.open = false
+}
+
+/// Returns the cached `DiffEntry` for the currently displayed `(file_id, diff_commit_ix)`, if any.
+pub fn Inspector.current_diff(insp: Inspector) -> Option<view DiffEntry> from { insp } {
+    let .Some(fid) = insp.file_id else { return .None }
+    let .Some(cix) = insp.diff_commit_ix else { return .None }
+    insp.cache.get_view(DiffKey { file_id: fid, commit_ix: cix })
+}
+
+/// Opens (or switches) the inspector to `file_id` at `state.commit_ix`, updating metrics,
+/// history dots, and lazily loading the diff into the cache.
+pub fn Inspector.open_file(
+    mut insp: Inspector,
+    timeline: strata.Timeline,
+    layout: strata.layout.CityLayout,
+    state: strata.CommitState,
+    file_id: u32,
+) needs { std.sys.Fs } {
+    if file_id.to_u64() >= timeline.files.len() {
+        return
+    }
+    insp.open = true
+    insp.file_id = .Some(file_id)
+    if insp.dots_file_id != .Some(file_id) {
+        insp.dots = file_history_dots(timeline, file_id)
+        insp.dots_file_id = .Some(file_id)
+    }
+    insp.sync_commit(timeline, layout, state)
+}
+
+/// Refreshes metrics and lazy diff selection for the current `state` when the drawer is open.
+pub fn Inspector.sync_commit(
+    mut insp: Inspector,
+    timeline: strata.Timeline,
+    layout: strata.layout.CityLayout,
+    state: strata.CommitState,
+) needs { std.sys.Fs } {
+    if !insp.open {
+        return
+    }
+    let .Some(file_id) = insp.file_id else { return }
+    insp.current_commit_ix = state.commit_ix
+    insp.metrics = .Some(compute_metrics(timeline, layout, state, file_id, insp.dots.view_of()))
+
+    let target_ix = effective_diff_commit(insp.dots.view_of(), state.commit_ix)
+    insp.diff_commit_ix = target_ix
+    insp.diff_is_exact = target_ix == .Some(state.commit_ix)
+
+    if target_ix is .Some(cix) {
+        insp.ensure_diff(timeline, file_id, cix)
+    }
+}
+
+/// Ensures `(file_id, commit_ix)` is present in `insp.cache`, computing it via
+/// `strata.history_diff.compute` only on a cache miss.
+priv fn Inspector.ensure_diff(
+    mut insp: Inspector, timeline: strata.Timeline, file_id: u32, commit_ix: u64,
+) needs { std.sys.Fs } {
+    let key = DiffKey { file_id, commit_ix }
+    if insp.cache.contains(key) {
+        return
+    }
+    if timeline.repo_root.is_empty() {
+        insp.cache.insert(key, DiffEntry.Unavailable("No backing Git repository"))
+        return
+    }
+    if insp.store is .None {
+        let store_err = ""
+        let opened: Option<git.object.Store> = try {
+            .Some(strata.history_diff.open_store(timeline)?)
+        } catch {
+            std.sys.IoError { path, .. } => {
+                store_err = "Could not open Git objects at $path"
+                .None
+            }
+            e => {
+                store_err = "Could not open Git object store: $e"
+                .None
+            }
+        }
+        insp.store = move opened
+        if insp.store is .None {
+            insp.cache.insert(key, DiffEntry.Unavailable(move store_err))
+            return
+        }
+    }
+    let maybe_store = std.mem.replace(mut insp.store, .None)
+    if maybe_store is .Some(store) {
+        insp.diff_computes += 1
+        let entry: DiffEntry = try {
+            DiffEntry.Loaded(strata.history_diff.compute(mut store, timeline, file_id, commit_ix)?)
+        } catch {
+            strata.history_diff.HistoryDiffError.CommitOutOfRange { .. } => DiffEntry.Unavailable("Commit out of range"),
+            strata.history_diff.HistoryDiffError.FileOutOfRange { .. } => DiffEntry.Unavailable("File out of range"),
+            std.sys.IoError { path, .. } => DiffEntry.Unavailable("Could not read Git objects at $path"),
+            e => DiffEntry.Unavailable("Diff unavailable: $e"),
+        }
+        insp.store = .Some(move store)
+        insp.cache.insert(key, move entry)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pure Helpers: History Dots, Metrics & Formatting
+// ---------------------------------------------------------------------------------------------
+
+/// Collects all commits in `timeline` that added, modified, renamed, or deleted `file_id`,
+/// in chronological order.
+pub fn file_history_dots(timeline: strata.Timeline, file_id: u32) -> Vec<HistoryDot> {
+    let out: Vec<HistoryDot> = []
+    let n = std.num.min(timeline.deltas.len(), timeline.commits.len())
+    for ix in 0..n {
+        let delta = timeline.deltas[ix]
+        for c in delta.changes {
+            if c.file_id == file_id {
+                let meta = timeline.commits[ix]
+                let aid = meta.author_id.to_u64()
+                let author = if aid < timeline.authors.len() {
+                    timeline.authors[aid].clone()
+                } else {
+                    "unknown"
+                }
+                out.push(HistoryDot {
+                    commit_ix: ix,
+                    short_sha: meta.short_sha.clone(),
+                    date: strata.scrubber.format_date(meta.timestamp),
+                    author_id: meta.author_id,
+                    author,
+                    summary: meta.summary.clone(),
+                    kind: c.kind,
+                    lines_added: c.lines_added,
+                    lines_deleted: c.lines_deleted,
+                })
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Picks the commit index whose diff should be shown at `commit_ix`: `commit_ix` itself if the
+/// file changed there, otherwise the most recent commit `<= commit_ix` that touched the file.
+pub fn effective_diff_commit(dots: [HistoryDot], commit_ix: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for d in dots {
+        if d.commit_ix <= commit_ix {
+            best = .Some(d.commit_ix)
+        } else {
+            break
+        }
+    }
+    best
+}
+
+/// Computes time-accurate metrics for `file_id` at `state.commit_ix`.
+pub fn compute_metrics(
+    timeline: strata.Timeline,
+    layout: strata.layout.CityLayout,
+    state: strata.CommitState,
+    file_id: u32,
+    dots: [HistoryDot],
+) -> FileMetrics {
+    let fid = file_id.to_u64()
+    let path = if fid < timeline.files.len() { timeline.files[fid].clone() } else { "file #$fid" }
+    let basename = path_basename(path)
+    let district = district_label(layout, file_id)
+
+    let entry = find_file_entry(state, file_id)
+    let present = entry.is_some()
+    let lines: u64 = if entry is .Some(e) { e.lines } else { 0 }
+    let bytes: u64 = if entry is .Some(e) { e.bytes } else { 0 }
+
+    // Count commits up to `state.commit_ix` and determine the primary author as of that commit.
+    let commits_to_date: u64 = 0
+    let author_counts: Map<u32, u64> = Map.new()
+    let primary_id: Option<u32> = .None
+    let primary_count: u64 = 0
+    let last_dot_commit: Option<u64> = .None
+
+    for d in dots {
+        if d.commit_ix > state.commit_ix {
+            break
+        }
+        commits_to_date += 1
+        last_dot_commit = .Some(d.commit_ix)
+        let prev = author_counts.lookup(d.author_id) ?? 0
+        let next = prev + 1
+        author_counts.insert(d.author_id, next)
+        if next >= primary_count {
+            primary_count = next
+            primary_id = .Some(d.author_id)
+        }
+    }
+
+    let primary_author: str = match primary_id {
+        .Some(aid) => {
+            let i = aid.to_u64()
+            if i < timeline.authors.len() { timeline.authors[i].clone() } else { "unknown" }
+        }
+        .None => match entry {
+            .Some(e) => {
+                let i = e.last_author_id.to_u64()
+                if i < timeline.authors.len() { timeline.authors[i].clone() } else { "unknown" }
+            }
+            .None => "—"
+        }
+    }
+
+    let churn_count: u64 = match entry {
+        .Some(e) => e.churn_count
+        .None => commits_to_date
+    }
+    let last_touched_commit: Option<u64> = match entry {
+        .Some(e) => .Some(e.last_touched_commit)
+        .None => last_dot_commit
+    }
+    let is_hot = match entry {
+        .Some(e) => strata.lens.heat_at(e.last_touched_commit, state.commit_ix, strata.lens.DEFAULT_HEAT_DECAY) >= strata.scrubber.HOT_HEAT
+        .None => false
+    }
+
+    FileMetrics {
+        file_id,
+        path,
+        basename,
+        district,
+        present,
+        lines,
+        bytes,
+        churn_count,
+        primary_author,
+        primary_author_commits: primary_count,
+        commits_to_date,
+        total_file_commits: dots.len(),
+        last_touched_commit,
+        is_hot,
+    }
+}
+
+/// Formats a byte count cleanly (`"842 B"`, `"12.4 KB"`, `"1.2 MB"`).
+pub fn format_bytes(bytes: u64) -> str {
+    if bytes < 1024 {
+        "$bytes B"
+    } else if bytes < 1024 * 1024 {
+        let tenths = (bytes * 10 + 512) / 1024
+        let whole = tenths / 10
+        let frac = tenths % 10
+        "$whole.$frac KB"
+    } else {
+        let tenths = (bytes * 10 + 524288) / 1048576
+        let whole = tenths / 10
+        let frac = tenths % 10
+        "$whole.$frac MB"
+    }
+}
+
+/// Selects up to `max_dots` indices into `dots`, keeping chronological order and ensuring
+/// `active_commit_ix` (if present in `dots`) is included.
+pub fn visible_dot_indices(dots: [HistoryDot], active_commit_ix: Option<u64>, max_dots: u64) -> Vec<u64> {
+    let n = dots.len()
+    let out: Vec<u64> = []
+    if n == 0 || max_dots == 0 {
+        return out
+    }
+    if n <= max_dots {
+        for i in 0..n {
+            out.push(i)
+        }
+        return out
+    }
+    // Window of `max_dots` centered around the active dot (or the newest dots).
+    let active_pos = n - 1
+    if active_commit_ix is .Some(target) {
+        for i in 0..n {
+            if dots[i].commit_ix == target {
+                active_pos = i
+                break
+            }
+        }
+    }
+    let half = max_dots / 2
+    let start: u64 = if active_pos > half { active_pos - half } else { 0 }
+    if start + max_dots > n {
+        start = n - max_dots
+    }
+    for i in start..(start + max_dots) {
+        out.push(i)
+    }
+    out
+}
+
+priv fn path_basename(path: str) -> str {
+    let segs = path.split("/")
+    let n = segs.len()
+    for k in 0..n {
+        let s = segs[n - 1 - k]
+        if !s.is_empty() {
+            return s.clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn district_label(layout: strata.layout.CityLayout, file_id: u32) -> str {
+    let .Some(lot) = layout.lot_for(file_id) else { return "/" }
+    let .Some(d) = layout.district_for(lot.district_id) else { return "/" }
+    if d.path.is_empty() { "/" } else { "${d.path}/" }
+}
+
+priv fn find_file_entry(state: strata.CommitState, file_id: u32) -> Option<strata.FileEntry> {
+    let lo: u64 = 0
+    let hi = state.entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let f = state.entries[mid].file_id
+        if f < file_id {
+            lo = mid + 1
+        } else if f > file_id {
+            hi = mid
+        } else {
+            return .Some(state.entries[mid])
+        }
+    }
+    .None
+}
+
+priv fn dot_color(kind: strata.ChangeKind) -> u32 {
+    match kind {
+        .Add => ACCENT_GREEN
+        .Modify => ACCENT_AMBER
+        .Rename => ACCENT_BLUE
+        .Delete => ACCENT_RED
+    }
+}
+
+priv fn status_label(status: strata.history_diff.DiffStatus) -> str {
+    match status {
+        .Added => "Added"
+        .Modified => "Modified"
+        .Deleted => "Deleted"
+        .Renamed => "Renamed"
+        .Unchanged => "Unchanged"
+        .Absent => "Absent"
+    }
+}
+
+priv fn status_color(status: strata.history_diff.DiffStatus) -> u32 {
+    match status {
+        .Added => ACCENT_GREEN
+        .Modified => ACCENT_AMBER
+        .Deleted => ACCENT_RED
+        .Renamed => ACCENT_BLUE
+        .Unchanged => TEXT_MUTED
+        .Absent => TEXT_DIM
+    }
+}
+
+priv fn dot_for_commit(dots: [HistoryDot], commit_ix: u64) -> Option<HistoryDot> {
+    for d in dots {
+        if d.commit_ix == commit_ix {
+            return .Some(HistoryDot {
+                commit_ix: d.commit_ix,
+                short_sha: d.short_sha.clone(),
+                date: d.date.clone(),
+                author_id: d.author_id,
+                author: d.author.clone(),
+                summary: d.summary.clone(),
+                kind: d.kind,
+                lines_added: d.lines_added,
+                lines_deleted: d.lines_deleted,
+            })
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// View
+// ---------------------------------------------------------------------------------------------
+
+/// Pre-interned styles for every `syntax.Tone` so diff rendering allocates no per-token styles.
+priv struct ToneStyles {
+    priv plain: ui.StyleId
+    priv space: ui.StyleId
+    priv keyword: ui.StyleId
+    priv string_lit: ui.StyleId
+    priv comment: ui.StyleId
+    priv number: ui.StyleId
+    priv type_name: ui.StyleId
+    priv function: ui.StyleId
+    priv property: ui.StyleId
+    priv parameter: ui.StyleId
+    priv variable: ui.StyleId
+    priv constant: ui.StyleId
+    priv operator: ui.StyleId
+    priv punctuation: ui.StyleId
+    priv addition: ui.StyleId
+    priv deletion: ui.StyleId
+    priv info: ui.StyleId
+}
+
+priv fn make_tone_styles<Msg>(mut v: ui.View<Msg>) -> ToneStyles {
+    let mono = ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.84 }
+    ToneStyles {
+        plain: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Plain).to_color(1.0)), font: mono }),
+        space: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Space).to_color(1.0)), font: mono }),
+        keyword: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Keyword).to_color(1.0)), font: mono }),
+        string_lit: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.StringLit).to_color(1.0)), font: mono }),
+        comment: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Comment).to_color(1.0)), font: mono }),
+        number: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Number).to_color(1.0)), font: mono }),
+        type_name: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Type).to_color(1.0)), font: mono }),
+        function: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Function).to_color(1.0)), font: mono }),
+        property: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Property).to_color(1.0)), font: mono }),
+        parameter: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Parameter).to_color(1.0)), font: mono }),
+        variable: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Variable).to_color(1.0)), font: mono }),
+        constant: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Constant).to_color(1.0)), font: mono }),
+        operator: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Operator).to_color(1.0)), font: mono }),
+        punctuation: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Punctuation).to_color(1.0)), font: mono }),
+        addition: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Addition).to_color(1.0)), font: mono }),
+        deletion: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Deletion).to_color(1.0)), font: mono }),
+        info: v.style(ui.Style { color: .Some(strata.history_diff.tone_rgb(.Info).to_color(1.0)), font: mono }),
+    }
+}
+
+priv fn ToneStyles.get(ts: ToneStyles, tone: syntax.Tone) -> ui.StyleId {
+    match tone {
+        .Plain => ts.plain
+        .Space => ts.space
+        .Keyword => ts.keyword
+        .StringLit => ts.string_lit
+        .Comment => ts.comment
+        .Number => ts.number
+        .Type => ts.type_name
+        .Function => ts.function
+        .Property => ts.property
+        .Parameter => ts.parameter
+        .Variable => ts.variable
+        .Constant => ts.constant
+        .Operator => ts.operator
+        .Punctuation => ts.punctuation
+        .Addition => ts.addition
+        .Deletion => ts.deletion
+        .Info => ts.info
+    }
+}
+
+/// Draws the slide-in right-hand inspector drawer over the viewport region (`top_pad` from the
+/// top bar, `bottom_pad` from the bottom timeline bar).
+///
+/// The outer positioning layer uses `overlay: true, blocks_input: false` so clicks outside the
+/// drawer still reach the city viewport and timeline bar; the drawer `"panel"` itself sets
+/// `overlay: true, blocks_input: true`.
+pub fn draw_drawer(
+    mut v: ui.View<InspectorMsg>,
+    insp: Inspector,
+    win_w: f32,
+    top_pad: f32,
+    bottom_pad: f32,
+) {
+    let target_open: f32 = if insp.is_open() { 1.0 } else { 0.0 }
+    let slide_t = v.spring("inspector_slide", target_open, DRAWER_SPRING)
+    if !insp.is_open() {
+        return
+    }
+    let .Some(m) = insp.metrics else { return }
+
+    let drawer_w = std.f32.max(std.f32.min(DRAWER_W, win_w - MIN_VIEWPORT_MARGIN), 260.0)
+    let clamped_t = std.f32.clamp(slide_t, 0.0, 1.0)
+    let hidden_x = (1.0 - clamped_t) * drawer_w
+    let left_pad = std.f32.max(win_w - drawer_w + hidden_x, 0.0)
+
+    let layer_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        clip_children: true,
+        pad: ui.Insets { left: left_pad, top: top_pad, right: 0.0, bottom: bottom_pad },
+    })
+    let panel_st = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(ui.Color.from_rgb(PANEL_BG, 0.98)),
+        border: .Some(ui.Color.from_rgb(PANEL_BORDER, 1.0)),
+        border_w: 1.0,
+        pad: ui.Insets { left: 14.0, top: 12.0, right: 14.0, bottom: 12.0 },
+        shadow_blur: 24.0,
+        shadow_dy: 0.0,
+        shadow_alpha: 0.45,
+        clip_children: true,
+    })
+    let divider_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(DIVIDER_RGB, 1.0)) })
+
+    v.col("layer", ui.Box { h: .Fill, style: layer_st }) { mut v =>
+        v.col("panel", ui.Box { w: .Fixed(drawer_w), h: .Fill, gap: 10.0, style: panel_st }) { mut v =>
+            draw_header(mut v, m)
+            draw_metrics(mut v, m)
+            v.spacer_styled("sep_top", .Fill, .Fixed(1.0), divider_st)
+            draw_history_dots(mut v, insp, m)
+            v.spacer_styled("sep_mid", .Fill, .Fixed(1.0), divider_st)
+            draw_diff_section(mut v, insp)
+        }
+    }
+}
+
+priv fn draw_header(mut v: ui.View<InspectorMsg>, m: FileMetrics) {
+    let title_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_MAIN, 1.0)),
+        font: ui.Font { face: ui.FACE_SEMIBOLD, scale: 1.08 },
+    })
+    let path_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_MUTED, 1.0)),
+        font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.84 },
+    })
+    let badge_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(ACCENT_BLUE, 0.14)),
+        border: .Some(ui.Color.from_rgb(ACCENT_BLUE, 0.35)),
+        border_w: 1.0,
+        radius: 4.0,
+        pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0 },
+        color: .Some(ui.Color.from_rgb(ACCENT_BLUE, 1.0)),
+        font: ui.Font { face: ui.FACE_MEDIUM, scale: 0.78 },
+    })
+    let absent_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(ACCENT_RED, 0.14)),
+        border: .Some(ui.Color.from_rgb(ACCENT_RED, 0.4)),
+        border_w: 1.0,
+        radius: 4.0,
+        pad: ui.Insets { left: 6.0, top: 2.0, right: 6.0, bottom: 2.0 },
+        color: .Some(ui.Color.from_rgb(ACCENT_RED, 1.0)),
+        font: ui.Font { face: ui.FACE_MEDIUM, scale: 0.78 },
+    })
+    let close_st = ui.kit.ButtonStyle { size: .Sm }
+
+    v.col("header", ui.Box { h: .Hug, gap: 4.0 }) { mut v =>
+        v.row("title_row", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text_box("basename", strata.scrubber.ellipsize(m.basename, 34), .Hug, .Hug, title_st)
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            ui.kit.button(mut v, "close", "×", close_st, .Dark, InspectorMsg.Close)
+        }
+        v.text("path", strata.scrubber.ellipsize(m.path, MAX_PATH_BYTES), path_st)
+        v.row("badges", ui.Box { h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text_box("district", strata.scrubber.ellipsize(m.district, 32), .Hug, .Hug, badge_st)
+            if !m.present {
+                v.text_box("absent", "Not present at commit", .Hug, .Hug, absent_st)
+            }
+        }
+    }
+}
+
+priv fn draw_metrics(mut v: ui.View<InspectorMsg>, m: FileMetrics) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(CARD_BG, 1.0)),
+        border: .Some(ui.Color.from_rgb(CARD_BORDER, 1.0)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets { left: 10.0, top: 7.0, right: 10.0, bottom: 7.0 },
+    })
+    let lbl_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_DIM, 1.0)),
+        font: ui.Font { face: ui.FACE_MEDIUM, scale: 0.76 },
+    })
+    let val_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_MAIN, 1.0)),
+        font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.92 },
+    })
+    let hot_val_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(ACCENT_AMBER, 1.0)),
+        font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.92 },
+    })
+
+    let loc_txt = "${strata.scrubber.group_thousands(m.lines)} LOC · ${format_bytes(m.bytes)}"
+    let churn_txt = if m.churn_count == 1 { "1 touch" } else { "${strata.scrubber.group_thousands(m.churn_count)} touches" }
+    let author_txt = if m.primary_author_commits > 0 {
+        "${strata.scrubber.ellipsize(m.primary_author, 22)} (${m.primary_author_commits})"
+    } else {
+        strata.scrubber.ellipsize(m.primary_author, 26)
+    }
+
+    v.col("metrics", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+        v.row("row_a", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+            v.col("size_card", ui.Box { h: .Hug, gap: 2.0, style: card_st }) { mut v =>
+                v.text("lbl", "SIZE", lbl_st)
+                v.text("val", loc_txt, val_st)
+            }
+            v.col("churn_card", ui.Box { h: .Hug, gap: 2.0, style: card_st }) { mut v =>
+                v.text("lbl", "CHURN", lbl_st)
+                v.text("val", churn_txt, if m.is_hot { hot_val_st } else { val_st })
+            }
+        }
+        v.col("author_card", ui.Box { h: .Hug, gap: 2.0, style: card_st }) { mut v =>
+            v.text("lbl", "PRIMARY AUTHOR", lbl_st)
+            v.text("val", author_txt, val_st)
+        }
+    }
+}
+
+priv fn draw_history_dots(mut v: ui.View<InspectorMsg>, insp: Inspector, m: FileMetrics) {
+    let sec_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_MUTED, 1.0)),
+        font: ui.Font { face: ui.FACE_SEMIBOLD, scale: 0.8 },
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_MUTED, 1.0)),
+        font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.82 },
+    })
+
+    let shown = visible_dot_indices(insp.dots.view_of(), insp.diff_commit_ix, MAX_VISIBLE_DOTS)
+    let heading = "HISTORY · ${m.commits_to_date}/${m.total_file_commits} COMMITS"
+
+    v.col("history", ui.Box { h: .Hug, gap: 6.0 }) { mut v =>
+        v.text("heading", heading, sec_st)
+        v.row("dots", ui.Box { h: .Fixed(22.0), gap: 6.0, align: .Center }) { mut v =>
+            for k in 0..shown.len() {
+                let d = insp.dots[shown[k]]
+                let is_current = d.commit_ix == insp.current_commit_ix
+                let is_displayed = insp.diff_commit_ix == .Some(d.commit_ix)
+                let is_future = d.commit_ix > insp.current_commit_ix
+                let alpha: f32 = if is_current || is_displayed { 1.0 } else if is_future { 0.35 } else { 0.85 }
+                let size: f32 = if is_current || is_displayed { 13.0 } else { 10.0 }
+                let rgb = dot_color(d.kind)
+                let border: Option<ui.Color> = if is_current {
+                    .Some(ui.Color.from_rgb(0xFFFFFF, 0.95))
+                } else if is_displayed {
+                    .Some(ui.Color.from_rgb(ACCENT_AMBER, 0.9))
+                } else {
+                    .None
+                }
+                let bw: f32 = if border.is_some() { 2.0 } else { 0.0 }
+                let dot_st = v.style(ui.Style {
+                    bg: .Some(ui.Color.from_rgb(rgb, alpha)),
+                    hover_bg: .Some(ui.Color.from_rgb(rgb, 1.0)),
+                    border,
+                    border_w: bw,
+                    radius: size * 0.5,
+                })
+                v.row_ix(k, ui.Box { w: .Fixed(size), h: .Fixed(size), style: dot_st }) { mut v =>
+                    v.describe_click_label("Jump to ${d.short_sha}")
+                    v.on_click(InspectorMsg.JumpCommit(d.commit_ix))
+                }
+            }
+        }
+        if insp.diff_commit_ix is .Some(cix) {
+            if dot_for_commit(insp.dots.view_of(), cix) is .Some(d) {
+                let prefix = if insp.diff_is_exact { "" } else { "last touch · " }
+                let line = "$prefix${d.short_sha} · ${strata.scrubber.ellipsize(d.summary, MAX_DOT_SUMMARY_BYTES)}"
+                v.text("active_dot", line, sub_st)
+            }
+        }
+    }
+}
+
+priv fn draw_diff_section(mut v: ui.View<InspectorMsg>, insp: Inspector) {
+    let sec_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_MUTED, 1.0)),
+        font: ui.Font { face: ui.FACE_SEMIBOLD, scale: 0.8 },
+    })
+    let diff_box_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(DIFF_BG, 1.0)),
+        border: .Some(ui.Color.from_rgb(CARD_BORDER, 1.0)),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets { left: 6.0, top: 6.0, right: 6.0, bottom: 6.0 },
+        clip_children: true,
+    })
+    let empty_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_MUTED, 1.0)),
+        font: ui.Font { scale: 0.88 },
+        pad: ui.Insets { left: 8.0, top: 10.0, right: 8.0, bottom: 10.0 },
+    })
+    let add_stat_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(ADD_SIGN, 1.0)),
+        font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.82 },
+    })
+    let del_stat_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(DEL_SIGN, 1.0)),
+        font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.82 },
+    })
+
+    v.col("diff_section", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+        match insp.current_diff() {
+            .None => {
+                v.text("diff_heading", "DIFF", sec_st)
+                v.col("diff_empty", ui.Box { h: .Fill, style: diff_box_st }) { mut v =>
+                    v.text("msg", "File had not been created yet at this commit.", empty_st)
+                }
+            }
+            .Some(.Unavailable(reason)) => {
+                v.text("diff_heading", "DIFF", sec_st)
+                v.col("diff_unavail", ui.Box { h: .Fill, style: diff_box_st }) { mut v =>
+                    v.text("msg", reason, empty_st)
+                }
+            }
+            .Some(.Loaded(diff)) => {
+                let st_rgb = status_color(diff.status)
+                let st_badge = v.style(ui.Style {
+                    color: .Some(ui.Color.from_rgb(st_rgb, 1.0)),
+                    font: ui.Font { face: ui.FACE_SEMIBOLD, scale: 0.78 },
+                })
+                v.row("diff_header", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text_box("lbl", "DIFF", .Hug, .Hug, sec_st)
+                    v.text_box("status", status_label(diff.status), .Hug, .Hug, st_badge)
+                    v.spacer("gap", .Fill, .Fixed(1.0))
+                    v.text_box("added", "+${diff.lines_added}", .Hug, .Hug, add_stat_st)
+                    v.text_box("deleted", "-${diff.lines_deleted}", .Hug, .Hug, del_stat_st)
+                }
+                v.scroll("diff_scroll", ui.Box { h: .Fill, gap: 1.0, style: diff_box_st }) { mut v =>
+                    if diff.is_binary {
+                        v.text("binary", "Binary file — diff not shown.", empty_st)
+                    } else if diff.is_too_large {
+                        v.text("too_large", "File exceeds diff size limit.", empty_st)
+                    } else if diff.hunks.is_empty() {
+                        v.text("no_hunks", "No textual changes in this commit.", empty_st)
+                    } else {
+                        draw_diff_hunks(mut v, diff, empty_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_diff_hunks(mut v: ui.View<InspectorMsg>, diff: strata.history_diff.HistoricalDiff, note_st: ui.StyleId) {
+    let tones = make_tone_styles(mut v)
+    let hunk_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(HUNK_BG, 1.0)),
+        radius: 4.0,
+        pad: ui.Insets { left: 6.0, top: 3.0, right: 6.0, bottom: 3.0 },
+        color: .Some(ui.Color.from_rgb(HUNK_TEXT, 1.0)),
+        font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.8 },
+    })
+    let ctx_row_st = v.style(ui.Style {
+        pad: ui.Insets { left: 4.0, top: 1.0, right: 4.0, bottom: 1.0 },
+        clip_children: true,
+    })
+    let add_row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(ADD_LINE_BG, 1.0)),
+        pad: ui.Insets { left: 4.0, top: 1.0, right: 4.0, bottom: 1.0 },
+        clip_children: true,
+    })
+    let del_row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(DEL_LINE_BG, 1.0)),
+        pad: ui.Insets { left: 4.0, top: 1.0, right: 4.0, bottom: 1.0 },
+        clip_children: true,
+    })
+    let gutter_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_DIM, 1.0)),
+        font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.8, align: .Right },
+    })
+    let add_sign_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(ADD_SIGN, 1.0)),
+        font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.84 },
+    })
+    let del_sign_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(DEL_SIGN, 1.0)),
+        font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.84 },
+    })
+    let ctx_sign_st = v.style(ui.Style {
+        color: .Some(ui.Color.from_rgb(TEXT_DIM, 1.0)),
+        font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.84 },
+    })
+
+    let rendered: u64 = 0
+    let row_id: u64 = 0
+    for h_ix in 0..diff.hunks.len() {
+        if rendered >= MAX_RENDERED_DIFF_LINES {
+            break
+        }
+        let h = diff.hunks[h_ix]
+        v.text("hunk_$h_ix", h.header, hunk_st)
+        for line in h.lines {
+            if rendered >= MAX_RENDERED_DIFF_LINES {
+                break
+            }
+            let (row_st, sign, sign_st) = match line.kind {
+                .Added => (add_row_st, "+", add_sign_st)
+                .Deleted => (del_row_st, "-", del_sign_st)
+                .Context => (ctx_row_st, " ", ctx_sign_st)
+            }
+            let num_txt = match line.kind {
+                .Deleted => if line.old_line is .Some(n) { "$n" } else { "" }
+                _ => if line.new_line is .Some(n) { "$n" } else { "" }
+            }
+            v.row_ix(row_id, ui.Box { h: .Hug, gap: 0.0, align: .Center, style: row_st }) { mut v =>
+                v.text_box("ln", num_txt, .Fixed(30.0), .Hug, gutter_st)
+                v.text_box("sg", " $sign ", .Hug, .Hug, sign_st)
+                if line.text.is_empty() || line.spans.is_empty() {
+                    let txt = if line.text.is_empty() { " " } else { line.text }
+                    v.text_box("txt", txt, .Hug, .Hug, tones.plain)
+                } else {
+                    for s_ix in 0..line.spans.len() {
+                        let sp = line.spans[s_ix]
+                        if sp.start < sp.end && sp.end <= line.text.len() {
+                            v.text_box("t$s_ix", line.text[sp.start..sp.end], .Hug, .Hug, tones.get(sp.tone))
+                        }
+                    }
+                }
+            }
+            rendered += 1
+            row_id += 1
+        }
+    }
+    let total = diff.total_lines()
+    if total > rendered {
+        v.text("truncated", "… ${total - rendered} more lines", note_st)
+    }
+}

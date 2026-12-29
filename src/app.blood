@@ -110,6 +110,7 @@ pub enum Msg {
     Pointer(Pointer)
     Scrub(strata.scrubber.ScrubMsg)
     Jump(strata.jump.JumpMsg)
+    Inspector(strata.inspector.InspectorMsg)
     ClearFocus
     /// Re-fit the camera to the whole city.
     FitView
@@ -165,6 +166,8 @@ pub struct Model {
     pub viewport_h: f32
     pub drag: DragState
     pub playback: strata.scrubber.Playback
+    /// Rolling-number odometer counters for the bottom timeline HUD stats.
+    pub hud_odometers: strata.scrubber.HudOdometers
     /// Commit-activity sparkline (`strata.scrubber.activity_bins`).
     pub sparkline: Vec<f32>
     /// Basename of the repository root.
@@ -179,6 +182,8 @@ pub struct Model {
     pub jump_index: strata.jump.JumpIndex
     /// State of the Cmd+K jump palette overlay.
     pub jump: strata.jump.Palette
+    /// State of the right-hand file inspector drawer.
+    pub inspector: strata.inspector.Inspector
     /// Tallest building anywhere in history, for camera fitting.
     priv max_height: f32
     priv scene_key: Option<SceneKey>
@@ -205,6 +210,8 @@ pub fn Model.new(
     let head = timeline.head_ix()
     let state = timeline.state_at(head)?
     let playback = strata.scrubber.Playback.new(timeline.len(), head)
+    let initial_hud = strata.scrubber.hud_for(timeline, state, strata.lens.DEFAULT_HEAT_DECAY)
+    let hud_odometers = strata.scrubber.HudOdometers.for_timeline(timeline, initial_hud)
     let sparkline = strata.scrubber.activity_bins(timeline.commits, strata.scrubber.MAX_SPARK_BINS)
     let root_name = repo_basename(timeline.repo_root)
     let repo_name = if root_name.is_empty() || root_name == "." { fallback_name.clone() } else { root_name }
@@ -237,6 +244,7 @@ pub fn Model.new(
         viewport_h: std.f32.max(viewport_h, 1.0),
         drag: DragState { pressed: false, last_x: 0.0, last_y: 0.0, travel: 0.0 },
         playback,
+        hud_odometers,
         sparkline,
         repo_name,
         fit_zoom: 1.0,
@@ -244,6 +252,7 @@ pub fn Model.new(
         cam_animate: false,
         jump_index,
         jump: strata.jump.Palette.new(),
+        inspector: strata.inspector.Inspector.new(),
         max_height,
         scene_key: .None,
     }
@@ -360,7 +369,7 @@ pub fn Model.sync_scene(mut m: Model) -> bool {
 }
 
 /// Reloads `state` for `playback.commit_ix`. Returns whether it changed.
-pub fn Model.load_commit(mut m: Model) -> bool {
+pub fn Model.load_commit(mut m: Model) -> bool needs { std.sys.Fs } {
     let ix = m.playback.commit_ix
     if ix == m.state.commit_ix {
         return false
@@ -370,7 +379,17 @@ pub fn Model.load_commit(mut m: Model) -> bool {
         strata.IngestError.CommitOutOfRange { .. } | strata.IngestError.ZeroStride | strata.IngestError.UnbornHead => return false,
     }
     m.state = next
+    if m.inspector.is_open() {
+        m.inspector.sync_commit(m.timeline, m.layout, m.state)
+    }
     true
+}
+
+/// Retargets the bottom HUD rolling-number odometers to the current `state`.
+/// Returns `.Some(gen)` if a `ScrubMsg.HudTick(gen)` should be scheduled.
+pub fn Model.sync_hud_odometers(mut m: Model) -> Option<u64> {
+    let hud = strata.scrubber.hud_for(m.timeline, m.state, strata.lens.DEFAULT_HEAT_DECAY)
+    m.hud_odometers.set_hud(hud, false)
 }
 
 /// Sets the lens.
@@ -396,14 +415,23 @@ pub fn Model.hit(m: Model, x: f32, y: f32) -> Option<strata.iso.HitTarget> {
     strata.iso.hit_test(m.cam, m.viewport_w, m.viewport_h, x, y, m.scene.prisms, m.scene.districts)
 }
 
-/// Focuses what lies under `(x, y)`: a building, or a nested district. The root district and
-/// empty space clear the focus.
-pub fn Model.click(mut m: Model, x: f32, y: f32) {
+/// Focuses what lies under `(x, y)`: a building (opening the right inspector drawer), or a
+/// nested district. The root district and empty space clear the focus and close the inspector.
+pub fn Model.click(mut m: Model, x: f32, y: f32) needs { std.sys.Fs } {
     m.sync_scene()
-    m.focus = match m.hit(x, y) {
-        .Some(.Building(f)) => .Building(f)
-        .Some(.District(d)) => if d == 0 { .None } else { .District(d) }
-        .None => .None
+    match m.hit(x, y) {
+        .Some(.Building(f)) => {
+            m.focus = .Building(f)
+            m.inspector.open_file(m.timeline, m.layout, m.state, f)
+        }
+        .Some(.District(d)) => {
+            m.focus = if d == 0 { .None } else { .District(d) }
+            m.inspector.close()
+        }
+        .None => {
+            m.focus = .None
+            m.inspector.close()
+        }
     }
 }
 
@@ -439,7 +467,7 @@ pub fn Model.fly_to(mut m: Model, target: strata.iso.Camera) {
 }
 
 /// Focuses `file_id` and smoothly flies the camera to frame its building lot.
-pub fn Model.fly_to_file(mut m: Model, file_id: u32) -> bool {
+pub fn Model.fly_to_file(mut m: Model, file_id: u32) -> bool needs { std.sys.Fs } {
     let .Some(lot) = m.layout.lot_for(file_id) else { return false }
     let height: f32 = match entry_for(m.state, file_id) {
         .Some(e) => strata.lens.building_height(e.lines, e.bytes)
@@ -457,6 +485,7 @@ pub fn Model.fly_to_file(mut m: Model, file_id: u32) -> bool {
     let hi = m.fit_zoom * strata.jump.MAX_BUILDING_FLY_ZOOM_FRAC
     let target = strata.jump.camera_for_lot(lot, height, m.viewport_w, m.viewport_h, lo, hi)
     m.focus = .Building(file_id)
+    m.inspector.open_file(m.timeline, m.layout, m.state, file_id)
     m.fly_to(target)
     true
 }
@@ -468,12 +497,13 @@ pub fn Model.fly_to_district(mut m: Model, district_id: u32) -> bool {
     let hi = m.fit_zoom * MAX_ZOOM_FRAC
     let target = strata.jump.camera_for_district(dbox, m.max_height, m.viewport_w, m.viewport_h, lo, hi)
     m.focus = if district_id == 0 { .None } else { .District(district_id) }
+    m.inspector.close()
     m.fly_to(target)
     true
 }
 
 /// Pauses playback and seeks the timeline scrubber directly to `commit_ix`.
-pub fn Model.jump_to_commit(mut m: Model, commit_ix: u64) -> bool {
+pub fn Model.jump_to_commit(mut m: Model, commit_ix: u64) -> bool needs { std.sys.Fs } {
     m.playback.pause()
     let moved = m.playback.seek(commit_ix)
     if moved && m.load_commit() && m.hover.is_some() && !m.drag.pressed {
@@ -483,7 +513,7 @@ pub fn Model.jump_to_commit(mut m: Model, commit_ix: u64) -> bool {
 }
 
 /// Jumps to `author_id`'s most recent commit and flies to a file they touched there.
-pub fn Model.jump_to_author(mut m: Model, author_id: u32) -> bool {
+pub fn Model.jump_to_author(mut m: Model, author_id: u32) -> bool needs { std.sys.Fs } {
     let .Some(commit_ix) = m.jump_index.latest_commit_for_author(author_id) else { return false }
     let _ = m.jump_to_commit(commit_ix)
     if commit_ix < m.timeline.deltas.len() {
@@ -502,7 +532,7 @@ pub fn Model.jump_to_author(mut m: Model, author_id: u32) -> bool {
 }
 
 /// Executes one confirmed `JumpTarget` from the Cmd+K palette.
-pub fn Model.apply_jump(mut m: Model, target: strata.jump.JumpTarget) {
+pub fn Model.apply_jump(mut m: Model, target: strata.jump.JumpTarget) needs { std.sys.Fs } {
     match target {
         .File(fid) => { let _ = m.fly_to_file(fid) }
         .District(did) => { let _ = m.fly_to_district(did) }
@@ -524,7 +554,7 @@ pub fn Model.resize(mut m: Model, w: f32, h: f32) {
 }
 
 /// Applies one viewport pointer event: drag to pan, wheel to zoom, hover, and click to focus.
-pub fn Model.pointer(mut m: Model, p: Pointer) {
+pub fn Model.pointer(mut m: Model, p: Pointer) needs { std.sys.Fs } {
     m.resize(p.w, p.h)
     match p.kind {
         .Down => {
@@ -570,25 +600,45 @@ pub fn Model.pointer(mut m: Model, p: Pointer) {
 // Update
 // ---------------------------------------------------------------------------------------------
 
-/// Applies one message (the `on` callback of `ui.app.run`).
-pub fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+priv fn schedule_hud_sync(mut m: Model, mut cmds: ui.Cmds<Msg>) {
+    if m.sync_hud_odometers() is .Some(gen) {
+        cmds.after(std.time.millis(strata.scrubber.HUD_TICK_MS.to_i64()), Msg.Scrub(.HudTick(gen)))
+    }
+}
+
+/// Applies one message (the `on` callback of the desktop runner).
+pub fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
     match move msg {
         .SetLens(i) => m.set_lens(lens_from_index(i))
         .Pointer(p) => m.pointer(p)
-        .Scrub(s) => {
-            let out = m.playback.update(s)
-            if out.tick is .Some(gen) {
-                cmds.after(std.time.millis(strata.scrubber.TICK_MS.to_i64()), Msg.Scrub(.Tick(gen)))
+        .Scrub(s) => match s {
+            .HudTick(gen) => {
+                if m.hud_odometers.tick(gen) is .Some(next_gen) {
+                    cmds.after(std.time.millis(strata.scrubber.HUD_TICK_MS.to_i64()), Msg.Scrub(.HudTick(next_gen)))
+                }
             }
-            if out.moved && m.load_commit() && m.hover.is_some() && !m.drag.pressed {
-                // Buildings come and go between commits: re-pick what is under the pointer.
-                m.hover_at(m.hover_x, m.hover_y)
+            _ => {
+                let out = m.playback.update(s)
+                if out.tick is .Some(gen) {
+                    cmds.after(std.time.millis(strata.scrubber.TICK_MS.to_i64()), Msg.Scrub(.Tick(gen)))
+                }
+                if out.moved && m.load_commit() {
+                    schedule_hud_sync(mut m, mut cmds)
+                    if m.hover.is_some() && !m.drag.pressed {
+                        // Buildings come and go between commits: re-pick what is under the pointer.
+                        m.hover_at(m.hover_x, m.hover_y)
+                    }
+                }
             }
         }
         .Jump(jm) => {
+            let before_ix = m.state.commit_ix
             let out = m.jump.update(move jm, m.jump_index)
             if out.jumped is .Some(target) {
                 m.apply_jump(target)
+                if m.state.commit_ix != before_ix {
+                    schedule_hud_sync(mut m, mut cmds)
+                }
             }
             if out.focus_input {
                 cmds.focus(strata.jump.query_field_id(ui.key("root").child("jump")))
@@ -596,7 +646,23 @@ pub fn update(mut m: Model, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
                 cmds.focus(ui.Id.none())
             }
         }
-        .ClearFocus => m.focus = .None
+        .Inspector(im) => match im {
+            .Close => {
+                m.inspector.close()
+                if m.focus is .Building(_) {
+                    m.focus = .None
+                }
+            }
+            .JumpCommit(commit_ix) => {
+                if m.jump_to_commit(commit_ix) {
+                    schedule_hud_sync(mut m, mut cmds)
+                }
+            }
+        }
+        .ClearFocus => {
+            m.focus = .None
+            m.inspector.close()
+        }
         .FitView => {
             m.fit()
             m.cam_animate = true
@@ -634,8 +700,11 @@ pub fn view(m: Model, mut v: ui.View<Msg>) {
             draw_viewport(m, mut v, vw, vh)
             let hud = strata.scrubber.hud_for(m.timeline, m.state, strata.lens.DEFAULT_HEAT_DECAY)
             v.scope("timeline", { move s: strata.scrubber.ScrubMsg => Msg.Scrub(s) }) { mut v =>
-                strata.scrubber.draw_bar(mut v, m.playback, hud, m.sparkline, win_w)
+                strata.scrubber.draw_bar(mut v, m.playback, hud, m.hud_odometers, m.sparkline, win_w)
             }
+        }
+        v.scope("inspector", { move im: strata.inspector.InspectorMsg => Msg.Inspector(im) }) { mut v =>
+            strata.inspector.draw_drawer(mut v, m.inspector, win_w, TOP_BAR_H, strata.scrubber.BAR_H)
         }
         if m.jump.open {
             v.scope("jump", { move jm: strata.jump.JumpMsg => Msg.Jump(move jm) }) { mut v =>
@@ -815,7 +884,58 @@ priv fn draw_tooltip(m: Model, mut v: ui.View<Msg>, target: strata.iso.HitTarget
 
 /// Opens the desktop window and runs until it closes. Returns `0` on a clean exit, `2` if the
 /// window could not be opened.
-pub fn run(move m: Model) -> u8 needs { ui.WindowHost } {
+pub fn run(move m: Model) -> u8 needs { std.sys.Fs, ui.WindowHost } {
     let title = "Strata — ${m.repo_name}"
-    ui.app.run(title, WINDOW_W, WINDOW_H, move m, view, update)
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = move m
+    let opened = false
+    let clean = true
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        clean = false
+        r.sh.clear()
+        r.sh.window(ui.app.MAIN, title, WINDOW_W, WINDOW_H)
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { clean = true; return 2u8 }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        view(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    update(mut s, move msg, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => {
+                    pump = .Done
+                }
+            }
+        }
+        clean = true
+    }
+    0u8
 }

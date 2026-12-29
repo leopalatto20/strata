@@ -11,7 +11,7 @@ priv fn app_fixture() -> strata.app.Model needs { std.sys.Fs } fails { strata.In
 
 priv fn scene_on(
     mut m: strata.app.Model, move msg: strata.app.Msg, move cmds: ui.Cmds<strata.app.Msg>,
-) -> ui.Cmds<strata.app.Msg> {
+) -> ui.Cmds<strata.app.Msg> needs { std.sys.Fs } {
     let c = move cmds
     strata.app.update(mut m, move msg, mut c)
     c
@@ -26,7 +26,7 @@ priv fn type_chars(
     mut w: ui.Scene<strata.app.Msg>,
     mut m: strata.app.Model,
     s: str,
-) {
+) needs { std.sys.Fs } {
     for i in 0..s.len() {
         let ch = s.byte(i)
         if ch == ' ' {

@@ -11,23 +11,23 @@ priv fn fixture() -> Model needs { std.sys.Fs } fails { strata.IngestError, git.
 }
 
 /// Adapts `update` to the `ui.Scene.input_with` callback shape.
-priv fn scene_on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+priv fn scene_on(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs } {
     let c = move cmds
     update(mut m, move msg, mut c)
     c
 }
 
-priv fn send(mut m: Model, move msg: Msg) -> ui.Cmds<Msg> {
+priv fn send(mut m: Model, move msg: Msg) -> ui.Cmds<Msg> needs { std.sys.Fs } {
     let cmds = ui.Cmds.new<Msg>()
     update(mut m, move msg, mut cmds)
     cmds
 }
 
-priv fn pointer(mut m: Model, kind: PointerKind, x: f32, y: f32) {
+priv fn pointer(mut m: Model, kind: PointerKind, x: f32, y: f32) needs { std.sys.Fs } {
     let _ = send(mut m, Msg.Pointer(Pointer { kind, x, y, w: m.viewport_w, h: m.viewport_h, dy: 0.0 }))
 }
 
-priv fn wheel(mut m: Model, x: f32, y: f32, dy: f32) {
+priv fn wheel(mut m: Model, x: f32, y: f32, dy: f32) needs { std.sys.Fs } {
     let _ = send(mut m, Msg.Pointer(Pointer { kind: .Wheel, x, y, w: m.viewport_w, h: m.viewport_h, dy }))
 }
 
@@ -230,7 +230,15 @@ test "scrub messages reload the cached commit state and schedule ticks" {
         let _ = send(mut m, Msg.Scrub(.SetSpeed(2)))
         let next = send(mut m, Msg.Scrub(.Tick(gen)))
         assert m.playback.commit_ix == head && m.state.commit_ix == head
-        assert !m.playback.playing && next.is_empty()
+        assert !m.playback.playing
+        // Playback stopped at HEAD, so no playback `Tick` is scheduled (a `HudTick` may run for odometers).
+        let saw_play_tick = false
+        while next.pop() is .Some(eff) {
+            if eff is ui.Effect.After { msg: .Scrub(.Tick(_)), .. } {
+                saw_play_tick = true
+            }
+        }
+        assert !saw_play_tick
     }
 }
 

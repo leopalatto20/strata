@@ -14,6 +14,12 @@ namespace strata.scrubber
 /// Delay between playback ticks while playing (about 30 per second).
 pub const TICK_MS: u64 = 33
 
+/// Delay between HUD rolling-number odometer ticks while animating (~60 fps).
+pub const HUD_TICK_MS: u64 = 16
+
+/// Duration of the rolling-number odometer spring animation, in seconds.
+pub const HUD_ODOMETER_DURATION: f32 = 0.28
+
 /// Commits per second at `Speed.X1`.
 pub const BASE_COMMITS_PER_SEC: f32 = 2.0
 
@@ -241,6 +247,8 @@ pub enum ScrubMsg {
     Drag { phase: DragPhase, frac: f32 }
     /// One playback tick from the chain with this generation.
     Tick(u64)
+    /// One rolling-number HUD animation tick from the chain with this generation.
+    HudTick(u64)
 }
 
 /// Stage of a scrubber drag.
@@ -314,6 +322,7 @@ pub fn Playback.update(mut p: Playback, msg: ScrubMsg) -> Outcome {
             let again: Option<u64> = if p.playing { .Some(p.tick_gen) } else { .None }
             Outcome { moved, tick: again }
         }
+        .HudTick(_) => outcome(false)
     }
 }
 
@@ -441,6 +450,107 @@ pub fn stats_line(h: CommitHud) -> str {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Rolling-number HUD odometers
+// ---------------------------------------------------------------------------------------------
+
+/// Number of decimal digits required to display `n` (at least `1`).
+pub fn decimal_places(n: u64) -> u64 {
+    loop (q: u64 = n, count: u64 = 1) {
+        if q < 10 { break count }
+        continue(q / 10, count + 1)
+    }
+}
+
+priv fn make_odometer(value: u64, columns: u64) -> motion.Odometer {
+    let cols = std.num.clamp(std.num.max(columns, decimal_places(value)), 1, 20)
+    if motion.Odometer.new(value, cols, HUD_ODOMETER_DURATION) is .Some(o) {
+        return o
+    }
+    loop {
+        if motion.Odometer.new(0, 1, 0.25) is .Some(o) {
+            return o
+        }
+    }
+}
+
+priv fn update_odometer(mut o: motion.Odometer, value: u64, reduced: bool) {
+    if !o.set(value, reduced) {
+        o = make_odometer(value, decimal_places(value))
+    }
+}
+
+/// Three `motion.Odometer` counters backing the bottom timeline HUD stats: live files,
+/// total LOC, and active hot files.
+pub struct HudOdometers {
+    pub files: motion.Odometer
+    pub loc: motion.Odometer
+    pub hot: motion.Odometer
+    /// Generation of the active HUD animation tick chain; stale ticks are ignored.
+    pub anim_gen: u64
+}
+
+/// Builds resting odometers sized for `t`'s peak file count and peak total LOC, initialized to `hud`.
+pub fn HudOdometers.for_timeline(t: strata.Timeline, hud: CommitHud) -> HudOdometers {
+    let peak_loc: u64 = hud.total_loc
+    let sum_peaks: u64 = 0
+    for p in t.peaks {
+        sum_peaks += p.lines
+    }
+    if sum_peaks > peak_loc {
+        peak_loc = sum_peaks
+    }
+    let files_cols = decimal_places(std.num.max(t.file_count(), hud.live_files))
+    let loc_cols = decimal_places(peak_loc)
+    let hot_cols = std.num.max(files_cols, decimal_places(hud.hot_files))
+    HudOdometers {
+        files: make_odometer(hud.live_files, files_cols),
+        loc: make_odometer(hud.total_loc, loc_cols),
+        hot: make_odometer(hud.hot_files, hot_cols),
+        anim_gen: 0,
+    }
+}
+
+/// Whether any of the three HUD odometers is still animating.
+pub fn HudOdometers.is_moving(o: HudOdometers) -> bool {
+    o.files.is_moving() || o.loc.is_moving() || o.hot.is_moving()
+}
+
+/// Retargets all three odometers to `hud`. When `reduced` is `false` and at least one wheel
+/// starts moving, bumps `anim_gen` and returns `.Some(anim_gen)` to schedule a `HudTick`.
+pub fn HudOdometers.set_hud(mut o: HudOdometers, hud: CommitHud, reduced: bool = false) -> Option<u64> {
+    update_odometer(mut o.files, hud.live_files, reduced)
+    update_odometer(mut o.loc, hud.total_loc, reduced)
+    update_odometer(mut o.hot, hud.hot_files, reduced)
+    if o.is_moving() {
+        o.anim_gen += 1
+        .Some(o.anim_gen)
+    } else {
+        .None
+    }
+}
+
+/// Advances all three odometers by `dt` seconds. Returns whether any wheel is still moving.
+pub fn HudOdometers.advance(mut o: HudOdometers, dt: f32) -> bool {
+    let m1 = o.files.advance(dt)
+    let m2 = o.loc.advance(dt)
+    let m3 = o.hot.advance(dt)
+    m1 || m2 || m3
+}
+
+/// Handles one `ScrubMsg.HudTick(gen)` step. Returns `.Some(gen)` to schedule the next frame
+/// if any wheel is still moving, or `.None` once settled (or when `gen` is stale).
+pub fn HudOdometers.tick(mut o: HudOdometers, gen: u64) -> Option<u64> {
+    if gen != o.anim_gen {
+        return .None
+    }
+    if o.advance(HUD_TICK_MS.to_f32() / 1000.0) {
+        .Some(gen)
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Timeline bar UI
 // ---------------------------------------------------------------------------------------------
 
@@ -457,7 +567,9 @@ priv const PLAYHEAD: u32 = 0xFFFFFF
 ///
 /// `spark` is `activity_bins` for the timeline. Keys: `"bar"` > `"controls"` holds `"back"`,
 /// `"play"`, `"fwd"`, `"speed"`, `"hud"` and `"stats"`; `"bar"` > `"track"` is the scrubber.
-pub fn draw_bar(mut v: ui.View<ScrubMsg>, p: Playback, hud: CommitHud, spark: [f32], width: f32) {
+pub fn draw_bar(
+    mut v: ui.View<ScrubMsg>, p: Playback, hud: CommitHud, odometers: HudOdometers, spark: [f32], width: f32,
+) {
     let bar_st = v.style(ui.Style {
         bg: .Some(ui.Color.from_rgb(BAR_BG, 1.0)),
         border: .Some(ui.Color.from_rgb(BAR_BORDER, 1.0)),
@@ -472,9 +584,9 @@ pub fn draw_bar(mut v: ui.View<ScrubMsg>, p: Playback, hud: CommitHud, spark: [f
         color: .Some(ui.Color.from_rgb(TEXT_MAIN, 1.0)),
         font: ui.Font { face: ui.FACE_MEDIUM },
     })
-    let stats_st = v.style(ui.Style {
+    let stat_lbl_st = v.style(ui.Style {
         color: .Some(ui.Color.from_rgb(TEXT_MUTED, 1.0)),
-        font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.92, align: .Right },
+        font: ui.Font { face: ui.FACE_TABULAR_MONO, scale: 0.86 },
     })
     let clip_st = v.style(ui.Style { clip_children: true })
     let track_st = v.style(ui.Style {
@@ -482,6 +594,18 @@ pub fn draw_bar(mut v: ui.View<ScrubMsg>, p: Playback, hud: CommitHud, spark: [f
         radius: 6.0,
         clip_children: true,
     })
+    let num_main = ui.kit.NumberType {
+        column: 8.5,
+        height: 20.0,
+        size: 13.0,
+        color: ui.Color.from_rgb(TEXT_MAIN, 1.0),
+    }
+    let num_hot = ui.kit.NumberType {
+        column: 8.5,
+        height: 20.0,
+        size: 13.0,
+        color: ui.Color.from_rgb(if hud.hot_files > 0 { SPARK_PLAYED } else { TEXT_MUTED }, 1.0),
+    }
     let track_w = std.f32.max(width - 2.0 * BAR_PAD_X, 1.0)
     let frac = p.fraction()
     let play_label = if p.playing { "❚❚ Pause" } else { "▶ Play" }
@@ -497,7 +621,14 @@ pub fn draw_bar(mut v: ui.View<ScrubMsg>, p: Playback, hud: CommitHud, spark: [f
                 v.text("meta", "${hud.short_sha} · ${hud.date} · ${hud.author} · ${hud.number}/${hud.total_commits}", meta_st)
                 v.text("summary", hud.summary, summary_st)
             }
-            v.text_box("stats", stats_line(hud), .Hug, .Hug, stats_st)
+            v.row("stats", ui.Box { w: .Hug, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                ui.kit.rolling_number(mut v, "files_num", odometers.files, num_main)
+                v.text_box("files_lbl", "files ·", .Hug, .Hug, stat_lbl_st)
+                ui.kit.rolling_number(mut v, "loc_num", odometers.loc, num_main)
+                v.text_box("loc_lbl", "LOC ·", .Hug, .Hug, stat_lbl_st)
+                ui.kit.rolling_number(mut v, "hot_num", odometers.hot, num_hot)
+                v.text_box("hot_lbl", "hot", .Hug, .Hug, stat_lbl_st)
+            }
         }
         v.stack("track", ui.Box { w: .Fixed(track_w), h: .Fixed(TRACK_H), style: track_st }) { mut v =>
             v.on_drag { e => .Some(track_drag(e)) }
