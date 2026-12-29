@@ -1,0 +1,360 @@
+namespace strata
+
+// Tests for `src/git_ingest.blood`. The `git` CLI runs only here, to build fixtures and to
+// cross-check the native reader; the library itself never spawns a process.
+
+/// Commits on the fixture's first-parent chain (more than two keyframes at stride 64).
+priv const FIXTURE_COMMITS: u64 = 140
+priv const IX_ADD_DOC: u64 = 10
+priv const IX_RENAME_DOC: u64 = 20
+priv const IX_DELETE_A: u64 = 30
+priv const IX_MODIFY_BIN: u64 = 40
+priv const IX_MERGE: u64 = 70
+priv const IX_SECOND_AUTHOR_FROM: u64 = 100
+
+priv fn ingest_git_env(author: str, ts: str) -> Vec<str> needs { std.sys.Env } {
+    let path_v = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    [
+        "PATH=${path_v}",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        // No background `gc --auto`: it would repack objects while the native reader runs.
+        "GIT_CONFIG_COUNT=2",
+        "GIT_CONFIG_KEY_0=gc.auto",
+        "GIT_CONFIG_VALUE_0=0",
+        "GIT_CONFIG_KEY_1=maintenance.auto",
+        "GIT_CONFIG_VALUE_1=false",
+        "GIT_AUTHOR_NAME=${author}",
+        "GIT_AUTHOR_EMAIL=dev@strata.test",
+        "GIT_COMMITTER_NAME=${author}",
+        "GIT_COMMITTER_EMAIL=dev@strata.test",
+        "GIT_AUTHOR_DATE=${ts}",
+        "GIT_COMMITTER_DATE=${ts}",
+    ]
+}
+
+/// Runs `git -C dir words...` and asserts it exits 0, returning stdout.
+priv fn check_git(
+    dir: str, words: Vec<str>, author: str = "Ada", ts: str = "1700000000 +0000",
+) -> str needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Env.var("GIT") ?? "git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    cmd.env = .Some(ingest_git_env(author, ts))
+    for w in words { std.sys.arg(mut cmd, w) }
+    let out = std.sys.Process.run_status(cmd)?
+    let ok = out.status is .Code(0)
+    if !ok { std.sys.Stdio.eprintln("git failed: ${out.stderr}") }
+    assert ok
+    out.stdout
+}
+
+priv fn write_file(dir: str, rel: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = std.path.join(dir, rel)
+    let parent = try { std.path.parent(p)? } catch { NotFound { .. } => dir.clone() }
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.write(p, data)?
+}
+
+priv fn write_text(dir: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_file(dir, rel, std.bytes.of_str(text))?
+}
+
+priv fn trim_newline(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '\n' || s.byte(end - 1) == '\r') { end -= 1 }
+    s[0..end].clone()
+}
+
+priv fn log_text(upto: u64) -> str {
+    let s = ""
+    for i in 1..=upto { s.push("entry $i\n") }
+    s
+}
+
+/// Builds a repository whose first-parent chain has `FIXTURE_COMMITS` commits, with adds,
+/// modifications, an exact rename, a delete, a binary blob, a merge and two authors.
+priv fn build_fixture(
+    root: str,
+) -> str needs { std.test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let dir = std.path.join(root, "fixture")
+    std.sys.Fs.make_dir_all(dir)?
+    let _ = check_git(dir, ["init", "-q", "-b", "main"])?
+    for k in 0..FIXTURE_COMMITS {
+        let ts = "${1700000000u64 + k * 60} +0000"
+        let author = if k >= IX_SECOND_AUTHOR_FROM { "Grace" } else { "Ada" }
+        if k == IX_MERGE {
+            let _ = check_git(dir, ["checkout", "-q", "-b", "side"])?
+            write_text(dir, "side.txt", "side 1\nside 2\n")?
+            let _ = check_git(dir, ["add", "-A"])?
+            let _ = check_git(dir, ["commit", "-q", "-m", "side work"], author, ts)?
+            let _ = check_git(dir, ["checkout", "-q", "main"])?
+            let _ = check_git(dir, ["merge", "-q", "--no-ff", "side", "-m", "merge side"], author, ts)?
+            continue
+        }
+        if k == 0 {
+            write_text(dir, "README.md", "hello\n")?
+            write_text(dir, "src/a.txt", "a1\na2\na3")?
+            write_file(dir, "bin.dat", [0u8, 1, 2, 0, 255, 10, 7])?
+        } else {
+            write_text(dir, "log.txt", log_text(k))?
+        }
+        if k == IX_ADD_DOC { write_text(dir, "docs/b.txt", "b1\nb2\n")? }
+        if k == IX_RENAME_DOC { let _ = check_git(dir, ["mv", "docs/b.txt", "docs/c.txt"])? }
+        if k == IX_DELETE_A { let _ = check_git(dir, ["rm", "-q", "src/a.txt"])? }
+        if k == IX_MODIFY_BIN { write_file(dir, "bin.dat", [0u8, 0, 0, 9])? }
+        let _ = check_git(dir, ["add", "-A"])?
+        let _ = check_git(dir, ["commit", "-q", "-m", "commit $k\n\nbody $k"], author, ts)?
+    }
+    dir
+}
+
+/// `(path, size)` pairs of every blob in `rev`'s tree according to `git ls-tree`, sorted by path.
+priv fn git_tree_sizes(
+    dir: str, rev: str,
+) -> Vec<(str, u64)> needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let out = check_git(dir, ["ls-tree", "-r", "-l", "--full-tree", rev.clone()])?
+    let rows: Vec<(str, u64)> = []
+    for line in out.lines() {
+        if line.is_empty() { continue }
+        let parts = line.split("\t")
+        let words: Vec<str> = []
+        for w in parts[0].split(" ") {
+            if !w.is_empty() { words.push(w.clone()) }
+        }
+        if words[1] != "blob" { continue }
+        rows.push((parts[1].clone(), std.num.parse_u64(words[3])?))
+    }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    rows
+}
+
+/// `(path, bytes)` pairs of a state, sorted by path.
+priv fn state_sizes(t: Timeline, s: CommitState) -> Vec<(str, u64)> {
+    let rows: Vec<(str, u64)> = []
+    for e in s.entries { rows.push((t.files[e.file_id.to_u64()].clone(), e.bytes)) }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    rows
+}
+
+priv fn check_state_matches_git(
+    t: Timeline, dir: str, ix: u64,
+) needs { std.test.Asserts, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow, IngestError } {
+    let want = git_tree_sizes(dir, t.commits[ix].sha)?
+    let got = state_sizes(t, t.state_at(ix)?)
+    assert got.len() == want.len()
+    for i in 0..got.len() {
+        assert got[i].0 == want[i].0
+        assert got[i].1 == want[i].1
+    }
+}
+
+priv fn find_file(t: Timeline, path: str) -> Option<u32> {
+    for i in 0..t.files.len() {
+        if t.files[i] == path { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn entry_for(t: Timeline, ix: u64, path: str) -> Option<FileEntry> fails { IngestError } {
+    let .Some(id) = find_file(t, path) else { return .None }
+    for e in t.state_at(ix)?.entries {
+        if e.file_id == id { return .Some(e) }
+    }
+    .None
+}
+
+test "unborn repository fails with UnbornHead" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.with_prefix("strata-unborn")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "empty")
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = check_git(dir, ["init", "-q", "-b", "main"])?
+        let unborn = try { let _ = Timeline.load(dir)?; false } catch {
+            IngestError.UnbornHead => true,
+            _ => ?,
+        }
+        assert unborn
+        let zero = try { let _ = Timeline.load_with_stride(dir, 0)?; false } catch {
+            IngestError.ZeroStride => true,
+            _ => ?,
+        }
+        assert zero
+    }
+}
+
+test "fixture history is chronological first-parent with full metadata" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.with_prefix("strata-chrono")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = build_fixture(tmp.path())?
+        let t = Timeline.load(dir)?
+        let want = check_git(dir, ["rev-list", "--first-parent", "--reverse", "HEAD"])?.lines()
+        assert t.len() == FIXTURE_COMMITS
+        assert want.len() == FIXTURE_COMMITS
+        for i in 0..t.len() {
+            assert t.commits[i].sha == want[i]
+            assert t.commits[i].short_sha == want[i][0..7]
+            assert t.deltas[i].commit_ix == i
+            assert t.deltas[i].author_id == t.commits[i].author_id
+            assert t.commits[i].files_touched == t.deltas[i].changes.len()
+            if i > 0 { assert t.commits[i].timestamp > t.commits[i - 1].timestamp }
+        }
+        assert t.head_ix() == FIXTURE_COMMITS - 1
+        assert t.commits[t.head_ix()].sha == trim_newline(check_git(dir, ["rev-parse", "HEAD"])?)
+        assert t.commits[0].timestamp == 1700000000
+        assert t.commits[5].summary == "commit 5"
+        assert t.commits[5].message.contains("body 5")
+        assert t.commits[IX_MERGE].summary == "merge side"
+        assert t.keyframe_stride() == KEYFRAME_STRIDE
+        assert t.keyframes.len() == 3
+        assert t.keyframes[1].commit_ix == 64
+        assert t.keyframes[2].commit_ix == 128
+
+        // Authors are interned once each.
+        assert t.author_count() == 2
+        assert t.authors[t.commits[0].author_id.to_u64()] == "Ada"
+        assert t.authors[t.commits[t.head_ix()].author_id.to_u64()] == "Grace"
+        let side_on_chain = t.commits.len() != t.deltas.len()
+        assert !side_on_chain
+        for c in t.commits { assert c.summary != "side work" }
+    }
+}
+
+test "fixture deltas keep add, modify, rename, delete and binary fidelity" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.with_prefix("strata-fidelity")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = build_fixture(tmp.path())?
+        let t = Timeline.load(dir)?
+
+        // Root commit: three adds from the empty tree.
+        let root = t.deltas[0]
+        assert root.changes.len() == 3
+        for c in root.changes { assert c.kind == ChangeKind.Add }
+        assert t.commits[0].lines_added == 1 + 3
+        let a = entry_for(t, 0, "src/a.txt")?
+        assert a is .Some(e) && e.lines == 3 && e.bytes == 8 && e.churn_count == 1
+
+        // Binary blob: bytes counted, zero lines, and a modification adds no line stats.
+        let bin0 = entry_for(t, 0, "bin.dat")?
+        assert bin0 is .Some(e) && e.lines == 0 && e.bytes == 7
+        let bin40 = entry_for(t, IX_MODIFY_BIN, "bin.dat")?
+        assert bin40 is .Some(e) && e.bytes == 4 && e.churn_count == 2 && e.last_touched_commit == IX_MODIFY_BIN
+        let bin_id = find_file(t, "bin.dat") ?? 0
+        assert t.peaks[bin_id.to_u64()].bytes == 7
+        assert t.peaks[bin_id.to_u64()].lines == 0
+
+        // Modify: log.txt grows one line per commit.
+        let log5 = entry_for(t, 5, "log.txt")?
+        assert log5 is .Some(e) && e.lines == 5 && e.churn_count == 5
+        assert t.commits[5].lines_added == 1
+        assert t.commits[5].lines_deleted == 0
+        let modify_seen = t.deltas[5].changes.len() == 1 && t.deltas[5].changes[0].kind == ChangeKind.Modify
+        assert modify_seen
+
+        // Exact rename keeps the file's history.
+        let rename = t.deltas[IX_RENAME_DOC].changes
+        let renamed = rename.len() == 2 && rename[0].kind == ChangeKind.Rename
+        assert renamed
+        assert t.files[rename[0].file_id.to_u64()] == "docs/c.txt"
+        assert t.files[rename[0].old_file_id.to_u64()] == "docs/b.txt"
+        assert entry_for(t, IX_RENAME_DOC, "docs/b.txt")? is .None
+        let c = entry_for(t, IX_RENAME_DOC, "docs/c.txt")?
+        assert c is .Some(e) && e.lines == 2 && e.churn_count == 2 && e.last_touched_commit == IX_RENAME_DOC
+        assert entry_for(t, IX_RENAME_DOC - 1, "docs/b.txt")? is .Some(_)
+
+        // Delete removes the file and counts its lines as deleted.
+        let del = t.deltas[IX_DELETE_A].changes
+        let deleted = del.len() == 2 && del[1].kind == ChangeKind.Delete && t.files[del[1].file_id.to_u64()] == "src/a.txt"
+        assert deleted
+        assert t.commits[IX_DELETE_A].lines_deleted == 3
+        assert entry_for(t, IX_DELETE_A - 1, "src/a.txt")? is .Some(_)
+        assert entry_for(t, IX_DELETE_A, "src/a.txt")? is .None
+        assert entry_for(t, t.head_ix(), "src/a.txt")? is .None
+
+        // Merge commit diffs against its first parent: only side.txt arrives.
+        let merge = t.deltas[IX_MERGE].changes
+        let merged = merge.len() == 1 && merge[0].kind == ChangeKind.Add && t.files[merge[0].file_id.to_u64()] == "side.txt"
+        assert merged
+        assert entry_for(t, IX_MERGE, "side.txt")? is .Some(_)
+
+        // The union of paths covers every path ever seen, deleted ones included.
+        assert t.file_count() == 7
+        assert find_file(t, "nope.txt") is .None
+        let a_id = find_file(t, "src/a.txt") ?? 0
+        assert t.peaks[a_id.to_u64()].lines == 3
+
+        // Second author shows up as last author after the switch.
+        let log_head = entry_for(t, t.head_ix(), "log.txt")?
+        assert log_head is .Some(e) && t.authors[e.last_author_id.to_u64()] == "Grace"
+        let readme = entry_for(t, t.head_ix(), "README.md")?
+        assert readme is .Some(e) && t.authors[e.last_author_id.to_u64()] == "Ada" && e.last_touched_commit == 0
+
+        // Every state matches `git ls-tree` at keyframes, around them and at the ends.
+        for ix in [0u64, 1, 20, 30, 63, 64, 65, 70, 127, 128, 129, t.head_ix()] {
+            check_state_matches_git(t, dir, ix)?
+        }
+    }
+}
+
+test "keyframe seeks equal full replay at every commit and stride" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.with_prefix("strata-keyframes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = build_fixture(tmp.path())?
+        let t = Timeline.load(dir)?
+        for ix in 0..t.len() {
+            let fast = t.state_at(ix)?
+            assert fast.commit_ix == ix
+            assert fast == replay_state(t, ix)?
+        }
+        for stride in [1u64, 7, 200] {
+            let other = Timeline.load_with_stride(dir, stride)?
+            assert other.keyframe_stride() == stride
+            assert other.keyframes.len() == (FIXTURE_COMMITS + stride - 1) / stride
+            for ix in 0..t.len() { assert other.state_at(ix)? == t.state_at(ix)? }
+        }
+
+        // Random access: jump to the ends, the middle, backward and forward again.
+        let last = t.head_ix()
+        let mid = t.len() / 2
+        let order = [last, 0u64, mid, 3, last, 64, 63, 129, 1, mid]
+        for ix in order { assert t.state_at(ix)? == replay_state(t, ix)? }
+        assert t.state_at(0)?.len() == 3
+        assert t.state_at(last)?.total_bytes() > 0
+        assert t.state_at(last)?.total_lines() > t.state_at(0)?.total_lines()
+
+        let out_of_range = try { let _ = t.state_at(t.len())?; false } catch {
+            IngestError.CommitOutOfRange { ix, len } => ix == FIXTURE_COMMITS && len == FIXTURE_COMMITS,
+            _ => ?,
+        }
+        assert out_of_range
+
+        // Packed objects (delta-compressed) yield the same timeline as loose ones.
+        let _ = check_git(dir, ["gc", "-q", "--aggressive"])?
+        let packed = Timeline.load(dir)?
+        assert packed.commits == t.commits
+        assert packed.files == t.files
+        assert packed.peaks == t.peaks
+        assert packed.deltas == t.deltas
+        assert packed.keyframes == t.keyframes
+    }
+}
+
+test "Strata's own repository loads and matches git" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let t = Timeline.load(".")?
+        let want = check_git(".", ["rev-list", "--first-parent", "--reverse", "HEAD"])?.lines()
+        assert t.len() == want.len()
+        for i in 0..t.len() { assert t.commits[i].sha == want[i] }
+        assert find_file(t, "package.blood") is .Some(_)
+        let small = Timeline.load_with_stride(".", 1)?
+        for ix in 0..t.len() {
+            assert t.state_at(ix)? == replay_state(t, ix)?
+            assert small.state_at(ix)? == t.state_at(ix)?
+            check_state_matches_git(t, ".", ix)?
+        }
+    }
+}

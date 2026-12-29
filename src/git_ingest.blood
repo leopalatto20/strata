@@ -1,0 +1,512 @@
+namespace strata
+
+// Native Git ingestion and the keyframe + delta timeline store.
+//
+// `Timeline.load` reads a repository's first-parent history through the `git` package (no
+// `git` subprocess), interns file paths and authors, and stores a full `Keyframe` every
+// `KEYFRAME_STRIDE` commits plus one compact `CommitDelta` per commit. `Timeline.state_at`
+// seeks to any commit by loading the nearest keyframe at or before it and replaying at most
+// `KEYFRAME_STRIDE - 1` deltas.
+
+/// Commits between full snapshots in a `Timeline` loaded with `Timeline.load`.
+pub const KEYFRAME_STRIDE: u64 = 64
+
+/// Bytes scanned for a NUL byte when deciding whether a blob is binary (Git's heuristic).
+priv const BINARY_SNIFF_BYTES: u64 = 8000
+
+/// Tree-entry mode type bits for a submodule commit (gitlink), which has no blob to read.
+priv const MODE_TYPE_MASK: u32 = 0xF000
+priv const MODE_GITLINK: u32 = 0xE000
+
+/// Failures specific to building or seeking a `Timeline`.
+@derive(Eq, Show, Copy)
+pub enum IngestError {
+    /// `HEAD` names a branch with no commits yet (a fresh `git init`).
+    UnbornHead
+    /// A keyframe stride of zero was requested.
+    ZeroStride
+    /// `commit_ix` is past the last commit of a timeline holding `len` commits.
+    CommitOutOfRange { ix: u64, len: u64 }
+}
+
+/// One live file at a given commit.
+@derive(Eq, Show, Copy)
+pub struct FileEntry {
+    /// Index into `Timeline.files`.
+    pub file_id: u32
+    /// Newline-based line count; `0` for binary or oversized blobs.
+    pub lines: u64
+    /// Blob size in bytes.
+    pub bytes: u64
+    /// Index of the last commit that added, modified or renamed this file.
+    pub last_touched_commit: u64
+    /// Index into `Timeline.authors` of the author of `last_touched_commit`.
+    pub last_author_id: u32
+    /// Number of commits that added, modified or renamed this file (renames carry history).
+    pub churn_count: u64
+}
+
+/// Every live file at one commit, sorted by `file_id`.
+@derive(Eq, Show)
+pub struct CommitState {
+    pub commit_ix: u64
+    pub entries: Vec<FileEntry>
+}
+
+/// Number of live files.
+pub fn CommitState.len(s: CommitState) -> u64 { s.entries.len() }
+
+/// Sum of `lines` over every live file.
+pub fn CommitState.total_lines(s: CommitState) -> u64 {
+    let n: u64 = 0
+    for e in s.entries { n += e.lines }
+    n
+}
+
+/// Sum of `bytes` over every live file.
+pub fn CommitState.total_bytes(s: CommitState) -> u64 {
+    let n: u64 = 0
+    for e in s.entries { n += e.bytes }
+    n
+}
+
+/// Kind of one file change in a `CommitDelta`.
+@derive(Eq, Show, Copy)
+pub enum ChangeKind {
+    Add
+    Modify
+    Delete
+    /// Exact rename: a deleted path and an added path with the same non-empty blob.
+    Rename
+}
+
+/// One file change applied by a commit.
+@derive(Eq, Show, Copy)
+pub struct FileChange {
+    pub kind: ChangeKind
+    /// The file this change leaves live (the deleted file for `Delete`, the new path for `Rename`).
+    pub file_id: u32
+    /// The previous path for `Rename`; equal to `file_id` for every other kind.
+    pub old_file_id: u32
+    /// Line count after the change (`0` for `Delete`).
+    pub lines: u64
+    /// Byte count after the change (`0` for `Delete`).
+    pub bytes: u64
+    pub lines_added: u64
+    pub lines_deleted: u64
+}
+
+/// The file changes one commit applies to its first parent's state.
+@derive(Eq, Show)
+pub struct CommitDelta {
+    pub commit_ix: u64
+    pub author_id: u32
+    pub changes: Vec<FileChange>
+}
+
+/// A full snapshot of the live files at `commit_ix`, sorted by `file_id`.
+@derive(Eq, Show)
+pub struct Keyframe {
+    pub commit_ix: u64
+    pub entries: Vec<FileEntry>
+}
+
+/// Metadata for one commit on the first-parent chain.
+@derive(Eq, Show)
+pub struct CommitMeta {
+    /// Full lowercase hex object ID.
+    pub sha: str
+    /// First 7 hex digits of `sha`.
+    pub short_sha: str
+    /// Author timestamp, Unix seconds.
+    pub timestamp: i64
+    /// Index into `Timeline.authors`.
+    pub author_id: u32
+    /// First line of the message.
+    pub summary: str
+    /// Full message.
+    pub message: str
+    /// Number of `FileChange`s in this commit's delta.
+    pub files_touched: u64
+    pub lines_added: u64
+    pub lines_deleted: u64
+}
+
+/// Largest size one file reached anywhere in history.
+@derive(Eq, Show, Copy)
+pub struct FilePeak {
+    pub lines: u64
+    pub bytes: u64
+}
+
+/// In-memory history of one repository's first-parent chain, oldest commit first.
+pub struct Timeline {
+    /// Worktree root of the repository (empty for a bare repository).
+    pub repo_root: str
+    /// Commits in chronological order: index 0 is the root commit, `len() - 1` is `HEAD`.
+    pub commits: Vec<CommitMeta>
+    /// Every path observed anywhere in history, indexed by `FileId`.
+    pub files: Vec<str>
+    /// Every author name observed, indexed by `AuthorId`.
+    pub authors: Vec<str>
+    /// Peak footprint per `FileId`.
+    pub peaks: Vec<FilePeak>
+    /// Snapshots at commits `0, stride, 2 * stride, ...`.
+    pub keyframes: Vec<Keyframe>
+    /// One delta per commit; `deltas[i].commit_ix == i`.
+    pub deltas: Vec<CommitDelta>
+    priv stride: u64
+}
+
+/// Loads the first-parent history of the repository containing `path` with `KEYFRAME_STRIDE`.
+pub fn Timeline.load(path: str) -> Timeline needs { std.sys.Fs } fails { IngestError, git.Error, std.sys.IoError } {
+    Timeline.load_with_stride(path, KEYFRAME_STRIDE)?
+}
+
+/// Loads like `Timeline.load` with a custom keyframe stride (must be at least 1).
+pub fn Timeline.load_with_stride(
+    path: str, stride: u64,
+) -> Timeline needs { std.sys.Fs } fails { IngestError, git.Error, std.sys.IoError } {
+    if stride == 0 { fail IngestError.ZeroStride }
+    let repo = git.open(path)?
+    let .Some(head) = git.refs.resolve_head(repo)? else { fail IngestError.UnbornHead }
+    let store = git.object.Store.open(repo)?
+    let walk = git.rev.Walk.new(git.rev.WalkOptions {
+        order: git.rev.SortOrder.Topo,
+        first_parent: true,
+        max_visited: std.u64.MAX,
+    })
+    walk.push(head)
+    let entries = walk.walk(mut store)?
+
+    let b = Builder {
+        files: [],
+        file_ids: Map.new(),
+        authors: [],
+        author_ids: Map.new(),
+        peaks: [],
+        live: [],
+        facts: Map.new(),
+    }
+    let commits: Vec<CommitMeta> = Vec.with_capacity(entries.len())
+    let keyframes: Vec<Keyframe> = []
+    let deltas: Vec<CommitDelta> = Vec.with_capacity(entries.len())
+    let prev_tree: Option<git.Oid> = .None
+    let n = entries.len()
+    for k in 0..n {
+        let e = entries[n - 1 - k]
+        let ix = k
+        let author_id = intern(mut b.authors, mut b.author_ids, e.commit.author.name)
+        let diffs = git.diff.diff_trees(mut store, prev_tree, .Some(e.commit.tree), git.diff.TreeDiffOptions.default())?
+        let changes = classify(mut b, mut store, diffs)?
+        apply_changes(mut b.live, changes, ix, author_id)
+        let added: u64 = 0
+        let deleted: u64 = 0
+        for c in changes {
+            added += c.lines_added
+            deleted += c.lines_deleted
+            if c.kind != ChangeKind.Delete {
+                let p = b.peaks[c.file_id.to_u64()]
+                b.peaks[c.file_id.to_u64()] = FilePeak {
+                    lines: std.num.max(p.lines, c.lines),
+                    bytes: std.num.max(p.bytes, c.bytes),
+                }
+            }
+        }
+        commits.push(CommitMeta {
+            sha: e.oid.to_hex(),
+            short_sha: e.oid.short_hex(7),
+            timestamp: e.commit.author.timestamp,
+            author_id,
+            summary: e.commit.summary.clone(),
+            message: e.commit.message.clone(),
+            files_touched: changes.len(),
+            lines_added: added,
+            lines_deleted: deleted,
+        })
+        if ix % stride == 0 {
+            keyframes.push(Keyframe { commit_ix: ix, entries: compact(b.live) })
+        }
+        deltas.push(CommitDelta { commit_ix: ix, author_id, changes })
+        prev_tree = .Some(e.commit.tree)
+    }
+    Timeline {
+        repo_root: repo.root.clone(),
+        commits,
+        files: b.files,
+        authors: b.authors,
+        peaks: b.peaks,
+        keyframes,
+        deltas,
+        stride,
+    }
+}
+
+/// Number of commits (always at least 1).
+pub fn Timeline.len(t: Timeline) -> u64 { t.commits.len() }
+
+/// Index of the `HEAD` commit.
+pub fn Timeline.head_ix(t: Timeline) -> u64 { t.commits.len() - 1 }
+
+/// Commits between keyframes.
+pub fn Timeline.keyframe_stride(t: Timeline) -> u64 { t.stride }
+
+/// Number of distinct paths seen in history (the union used by the treemap).
+pub fn Timeline.file_count(t: Timeline) -> u64 { t.files.len() }
+
+/// Number of distinct authors.
+pub fn Timeline.author_count(t: Timeline) -> u64 { t.authors.len() }
+
+/// The live files at `commit_ix`, rebuilt from the nearest keyframe at or before it.
+pub fn Timeline.state_at(t: Timeline, commit_ix: u64) -> CommitState fails { IngestError } {
+    if commit_ix >= t.commits.len() {
+        fail IngestError.CommitOutOfRange { ix: commit_ix, len: t.commits.len() }
+    }
+    let kf = commit_ix / t.stride
+    let base = kf * t.stride
+    let slots: Vec<Option<FileEntry>> = Vec.filled(t.files.len(), .None)
+    for e in t.keyframes[kf].entries { slots[e.file_id.to_u64()] = .Some(e) }
+    for i in base + 1..=commit_ix {
+        let d = t.deltas[i]
+        apply_changes(mut slots, d.changes, i, d.author_id)
+    }
+    CommitState { commit_ix, entries: compact(slots) }
+}
+
+/// The live files at `commit_ix`, rebuilt by replaying every delta from the root commit.
+///
+/// Slower reference path for `Timeline.state_at`, kept for verifying keyframe equivalence.
+priv fn replay_state(t: Timeline, commit_ix: u64) -> CommitState fails { IngestError } {
+    if commit_ix >= t.commits.len() {
+        fail IngestError.CommitOutOfRange { ix: commit_ix, len: t.commits.len() }
+    }
+    let slots: Vec<Option<FileEntry>> = Vec.filled(t.files.len(), .None)
+    for i in 0..=commit_ix {
+        let d = t.deltas[i]
+        apply_changes(mut slots, d.changes, i, d.author_id)
+    }
+    CommitState { commit_ix, entries: compact(slots) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Ingestion internals
+// ---------------------------------------------------------------------------------------------
+
+/// Size facts for one blob.
+@derive(Copy)
+priv struct BlobFacts {
+    priv lines: u64
+    priv bytes: u64
+}
+
+/// Mutable interning and live-state tables used while walking history.
+priv struct Builder {
+    priv files: Vec<str>
+    priv file_ids: Map<str, u32>
+    priv authors: Vec<str>
+    priv author_ids: Map<str, u32>
+    priv peaks: Vec<FilePeak>
+    /// Live entry per `FileId` at the commit being ingested.
+    priv live: Vec<Option<FileEntry>>
+    /// Blob facts cache keyed by blob ID (renames and reverts reuse blobs).
+    priv facts: Map<git.Oid, BlobFacts>
+}
+
+priv fn intern(mut names: Vec<str>, mut ids: Map<str, u32>, name: str) -> u32 {
+    if ids.get_cloned(name) is .Some(id) { return id }
+    let id = names.len().to_u32()
+    names.push(name.clone())
+    ids.insert(name.clone(), id)
+    id
+}
+
+priv fn intern_file(mut b: Builder, path: str) -> u32 {
+    let id = intern(mut b.files, mut b.file_ids, path)
+    if id.to_u64() == b.live.len() {
+        b.live.push(.None)
+        b.peaks.push(FilePeak { lines: 0, bytes: 0 })
+    }
+    id
+}
+
+priv fn is_gitlink(mode: u32) -> bool { (mode & MODE_TYPE_MASK) == MODE_GITLINK }
+
+/// Newline-based line count: newlines plus one for an unterminated last line; `0` if binary.
+priv fn count_lines(data: [u8]) -> u64 {
+    let n = data.len()
+    if n == 0 || looks_binary(data) { return 0 }
+    let lines = std.bytes.count_byte(data, '\n')
+    if data[n - 1] != '\n' { lines + 1 } else { lines }
+}
+
+priv fn looks_binary(data: [u8]) -> bool {
+    let lim = std.num.min(data.len(), BINARY_SNIFF_BYTES)
+    std.bytes.count_byte(data[0..lim], 0) > 0
+}
+
+/// Reads a blob, or `.None` if it is larger than the object store's read limit.
+priv fn read_blob_bounded(
+    mut store: git.object.Store, oid: git.Oid,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    try {
+        .Some(store.read_blob(oid)?)
+    } catch {
+        git.Error.ObjectTooLarge { .. } => .None,
+        _ => ?,
+    }
+}
+
+priv fn blob_facts(
+    mut b: Builder, mut store: git.object.Store, oid: git.Oid,
+) -> BlobFacts needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if b.facts.get_cloned(oid) is .Some(f) { return f }
+    let f = match read_blob_bounded(mut store, oid)? {
+        .Some(data) => BlobFacts { lines: count_lines(data.view_of()), bytes: data.len() },
+        .None => BlobFacts { lines: 0, bytes: store.read_header(oid)?.size },
+    }
+    b.facts.insert(oid, f)
+    f
+}
+
+/// Lines added and deleted between two blobs; `(0, 0)` when either is binary or oversized.
+priv fn line_stats(
+    mut store: git.object.Store, old_oid: git.Oid, new_oid: git.Oid,
+) -> (u64, u64) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let .Some(a) = read_blob_bounded(mut store, old_oid)? else { return (0, 0) }
+    let .Some(c) = read_blob_bounded(mut store, new_oid)? else { return (0, 0) }
+    let d = git.diff.diff_blobs(a.view_of(), c.view_of(), 0)
+    if d.is_binary { (0, 0) } else { (d.stats.added, d.stats.deleted) }
+}
+
+/// Turns one commit's tree diff into `FileChange`s, pairing exact renames.
+priv fn classify(
+    mut b: Builder, mut store: git.object.Store, diffs: Vec<git.diff.FileDiff>,
+) -> Vec<FileChange> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    // Deleted entries by blob ID, for exact-rename pairing.
+    let deleted_by_blob: Map<git.Oid, Vec<u64>> = Map.new()
+    let rename_used: Vec<bool> = Vec.filled(diffs.len(), false)
+    for i in 0..diffs.len() {
+        let d = diffs[i]
+        if d.kind == git.diff.DeltaKind.Deleted && !is_gitlink(d.old_mode) && d.old_oid is .Some(oid) {
+            let list = deleted_by_blob.get_cloned(oid) ?? []
+            list.push(i)
+            deleted_by_blob.insert(oid, list)
+        }
+    }
+
+    let out: Vec<FileChange> = []
+    // Adds and modifications (and renames, recorded at the new path).
+    for i in 0..diffs.len() {
+        let d = diffs[i]
+        if d.kind == git.diff.DeltaKind.Deleted { continue }
+        let .Some(new_oid) = d.new_oid else { continue }
+        if is_gitlink(d.new_mode) {
+            // Treat a file replaced by a submodule as a deletion; skip submodule-only changes.
+            if !is_gitlink(d.old_mode) && d.old_oid is .Some(_) {
+                out.push(delete_change(mut b, d.path))
+            }
+            continue
+        }
+        let facts = blob_facts(mut b, mut store, new_oid)?
+        let was_file = d.old_oid is .Some(_) && !is_gitlink(d.old_mode)
+        if was_file {
+            let .Some(old_oid) = d.old_oid else { continue }
+            let file_id = intern_file(mut b, d.path)
+            let (added, deleted) = line_stats(mut store, old_oid, new_oid)?
+            out.push(FileChange {
+                kind: ChangeKind.Modify, file_id, old_file_id: file_id,
+                lines: facts.lines, bytes: facts.bytes, lines_added: added, lines_deleted: deleted,
+            })
+            continue
+        }
+        // Added (or a submodule replaced by a file): look for an exact rename source.
+        let source: Option<u64> = .None
+        if facts.bytes > 0 && deleted_by_blob.get_cloned(new_oid) is .Some(cands) {
+            for c in cands {
+                if !rename_used[c] {
+                    source = .Some(c)
+                    break
+                }
+            }
+        }
+        let file_id = intern_file(mut b, d.path)
+        if source is .Some(src) {
+            rename_used[src] = true
+            let old_file_id = intern_file(mut b, diffs[src].path)
+            out.push(FileChange {
+                kind: ChangeKind.Rename, file_id, old_file_id,
+                lines: facts.lines, bytes: facts.bytes, lines_added: 0, lines_deleted: 0,
+            })
+        } else {
+            out.push(FileChange {
+                kind: ChangeKind.Add, file_id, old_file_id: file_id,
+                lines: facts.lines, bytes: facts.bytes, lines_added: facts.lines, lines_deleted: 0,
+            })
+        }
+    }
+    // Deletions not consumed by a rename.
+    for i in 0..diffs.len() {
+        let d = diffs[i]
+        if d.kind != git.diff.DeltaKind.Deleted || rename_used[i] || is_gitlink(d.old_mode) { continue }
+        out.push(delete_change(mut b, d.path))
+    }
+    out
+}
+
+priv fn delete_change(mut b: Builder, path: str) -> FileChange {
+    let file_id = intern_file(mut b, path)
+    let old_lines = match b.live[file_id.to_u64()] {
+        .Some(e) => e.lines,
+        .None => 0,
+    }
+    FileChange {
+        kind: ChangeKind.Delete, file_id, old_file_id: file_id,
+        lines: 0, bytes: 0, lines_added: 0, lines_deleted: old_lines,
+    }
+}
+
+/// Applies one commit's changes to a dense per-`FileId` slot table.
+priv fn apply_changes(mut slots: Vec<Option<FileEntry>>, changes: Vec<FileChange>, ix: u64, author_id: u32) {
+    for c in changes {
+        let at = c.file_id.to_u64()
+        match c.kind {
+            .Delete => slots[at] = .None,
+            .Add | .Modify => {
+                let churn = match slots[at] {
+                    .Some(e) => e.churn_count + 1,
+                    .None => 1,
+                }
+                slots[at] = .Some(touched(c, ix, author_id, churn))
+            }
+            .Rename => {
+                let from = c.old_file_id.to_u64()
+                let churn = match slots[from] {
+                    .Some(e) => e.churn_count + 1,
+                    .None => 1,
+                }
+                slots[from] = .None
+                slots[at] = .Some(touched(c, ix, author_id, churn))
+            }
+        }
+    }
+}
+
+priv fn touched(c: FileChange, ix: u64, author_id: u32, churn: u64) -> FileEntry {
+    FileEntry {
+        file_id: c.file_id,
+        lines: c.lines,
+        bytes: c.bytes,
+        last_touched_commit: ix,
+        last_author_id: author_id,
+        churn_count: churn,
+    }
+}
+
+/// Collects the live slots in `FileId` order.
+priv fn compact(slots: Vec<Option<FileEntry>>) -> Vec<FileEntry> {
+    let out: Vec<FileEntry> = []
+    for s in slots {
+        if s is .Some(e) { out.push(e) }
+    }
+    out
+}
