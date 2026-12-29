@@ -9,10 +9,44 @@ pub fn resolve_repo_path(args: [str]) -> str {
     }
 }
 
-/// Placeholder desktop application shell entry point for Phase 1.5.
-pub fn run_app(repo_path: str) -> u8 {
-    let _ = repo_path
-    0
+/// One-line summary of a loaded timeline, as printed by `run_app`.
+pub fn summarize(t: Timeline) -> str fails { IngestError } {
+    let head = t.head_ix()
+    let state = t.state_at(head)?
+    let meta = t.commits[head]
+    let s = "${t.len()} commits, ${t.file_count()} paths in history, ${state.len()} live files "
+    s.push("(${state.total_lines()} lines, ${state.total_bytes()} bytes), ${t.author_count()} authors, ")
+    s.push("keyframe every ${t.keyframe_stride()} commits; HEAD ${meta.short_sha} ${meta.summary}")
+    s
+}
+
+/// Application entry point: loads the repository's timeline and prints its summary.
+///
+/// Placeholder for the Phase 1.5 desktop shell. Returns the process exit status.
+pub fn run_app(repo_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let t = Timeline.load(repo_path)?
+        let line = "strata: ${summarize(t)?}\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(line))?
+        0
+    } catch {
+        IngestError.UnbornHead => {
+            std.sys.Stdio.eprintln("strata: $repo_path has no commits yet")
+            1
+        }
+        IngestError.ZeroStride | IngestError.CommitOutOfRange { .. } => {
+            std.sys.Stdio.eprintln("strata: internal timeline error")
+            1
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("strata: I/O error on $path: $kind")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("strata: cannot read Git history in $repo_path: $e")
+            1
+        }
+    }
 }
 
 pub fn main() -> u8 {

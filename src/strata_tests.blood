@@ -15,6 +15,25 @@ test "resolve_repo_path uses first argument" {
     assert resolve_repo_path(args) == "/tmp/example-repo"
 }
 
-test "run_app stub returns zero" {
-    assert run_app(".") == 0
+test "run_app loads Strata's own history and returns zero" {
+    provide { std.sys.SystemFs, std.sys.Stdio.Null } {
+        assert run_app(".") == 0
+    }
+}
+
+test "run_app returns one outside a Git repository" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Stdio.Null } {
+        let tmp = std.r#test.TempDir.with_prefix("strata-norepo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        assert run_app(tmp.path()) == 1
+    }
+}
+
+test "summarize reports commit and file counts" {
+    provide { std.sys.SystemFs } {
+        let t = Timeline.load(".")?
+        let s = summarize(t)?
+        assert s.starts_with("${t.len()} commits, ")
+        assert s.contains("HEAD ${t.commits[t.head_ix()].short_sha}")
+    }
 }
