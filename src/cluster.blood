@@ -272,6 +272,121 @@ pub fn AuthorStats.for_file(s: AuthorStats, file_id: u32) -> FileAuthorStats {
     if ix < s.files.len() { s.files[ix] } else { FileAuthorStats.empty() }
 }
 
+/// Incremental per-file author stats tracker.
+///
+/// Stepping forward from `commit_ix` to `target_ix > commit_ix` applies only
+/// `deltas[commit_ix + 1 ..= target_ix]` and re-finalizes only the touched `file_id`s, turning
+/// `O(C)` per-commit playback work into `O(touched)`.
+pub struct AuthorStatsTracker {
+    priv file_count: u64
+    priv initialized: bool
+    priv commit_ix: u64
+    priv accs: Vec<FileAuthorAcc>
+    pub files: Vec<FileAuthorStats>
+}
+
+/// Creates an empty tracker sized for `file_count` files.
+pub fn AuthorStatsTracker.new(file_count: u64) -> AuthorStatsTracker {
+    AuthorStatsTracker {
+        file_count,
+        initialized: false,
+        commit_ix: 0,
+        accs: [],
+        files: [],
+    }
+}
+
+/// Returns the commit index this tracker currently reflects, if initialized.
+pub fn AuthorStatsTracker.synced_commit(tr: AuthorStatsTracker) -> Option<u64> {
+    if tr.initialized { .Some(tr.commit_ix) } else { .None }
+}
+
+/// Synchronizes `tr` to `target_ix` (inclusive), stepping incrementally when moving forward.
+pub fn AuthorStatsTracker.sync_to(
+    mut tr: AuthorStatsTracker, deltas: [strata.CommitDelta], target_ix: u64,
+) {
+    if tr.initialized && tr.commit_ix == target_ix {
+        return
+    }
+    let file_count = tr.file_count
+    let limit = if deltas.is_empty() { 0 } else { std.num.min(target_ix + 1, deltas.len()) }
+
+    if tr.initialized && target_ix > tr.commit_ix {
+        let start = tr.commit_ix + 1
+        let touched: Vec<u64> = []
+        for i in start..limit {
+            let delta = deltas[i]
+            let author = delta.author_id
+            for ch in delta.changes {
+                let fid = ch.file_id.to_u64()
+                if fid >= file_count { continue }
+                match ch.kind {
+                    .Add | .Modify => {
+                        tr.accs[fid].record(author)
+                        touched.push(fid)
+                    }
+                    .Rename => {
+                        let old_fid = ch.old_file_id.to_u64()
+                        if old_fid < file_count && old_fid != fid {
+                            let carried = std.mem.replace(mut tr.accs[old_fid], FileAuthorAcc.new())
+                            tr.accs[fid] = move carried
+                            touched.push(old_fid)
+                        }
+                        tr.accs[fid].record(author)
+                        touched.push(fid)
+                    }
+                    .Delete => {
+                        tr.accs[fid] = FileAuthorAcc.new()
+                        touched.push(fid)
+                    }
+                }
+            }
+        }
+        for fid in touched {
+            tr.files[fid] = finalize_author_stats(tr.accs[fid])
+        }
+        tr.commit_ix = target_ix
+        return
+    }
+
+    // Cold start or backward seek: rebuild from commit 0..limit once.
+    tr.accs.clear()
+    for _ in 0..file_count {
+        tr.accs.push(FileAuthorAcc.new())
+    }
+    for i in 0..limit {
+        let delta = deltas[i]
+        let author = delta.author_id
+        for ch in delta.changes {
+            let fid = ch.file_id.to_u64()
+            if fid >= file_count { continue }
+            match ch.kind {
+                .Add | .Modify => tr.accs[fid].record(author)
+                .Rename => {
+                    let old_fid = ch.old_file_id.to_u64()
+                    if old_fid < file_count && old_fid != fid {
+                        let carried = std.mem.replace(mut tr.accs[old_fid], FileAuthorAcc.new())
+                        tr.accs[fid] = move carried
+                    }
+                    tr.accs[fid].record(author)
+                }
+                .Delete => tr.accs[fid] = FileAuthorAcc.new()
+            }
+        }
+    }
+    tr.files.clear()
+    for i in 0..file_count {
+        tr.files.push(finalize_author_stats(tr.accs[i]))
+    }
+    tr.commit_ix = target_ix
+    tr.initialized = true
+}
+
+/// Snapshot copy of the tracker's current `AuthorStats`.
+pub fn AuthorStatsTracker.snapshot(tr: AuthorStatsTracker) -> AuthorStats {
+    AuthorStats { commit_ix: tr.commit_ix, files: tr.files.clone() }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Feature extraction & k-means clustering
 // ---------------------------------------------------------------------------------------------

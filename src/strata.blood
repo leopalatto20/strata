@@ -56,10 +56,41 @@ pub fn run_app(repo_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.Windo
     }
 }
 
+pub fn run_app_parallel(repo_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } {
+    try {
+        let (vw, vh) = strata.app.viewport_for(strata.app.WINDOW_W, strata.app.WINDOW_H)
+        let model = strata.app.load_parallel(repo_path, vw, vh)?
+        let line = "strata: ${summarize(model.timeline)?}\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(line))?
+        let code = strata.app.run(move model)
+        if code != 0 {
+            std.sys.Stdio.eprintln("strata: cannot open a desktop window (status $code)")
+        }
+        code
+    } catch {
+        IngestError.UnbornHead => {
+            std.sys.Stdio.eprintln("strata: $repo_path has no commits yet")
+            1
+        }
+        IngestError.ZeroStride | IngestError.CommitOutOfRange { .. } => {
+            std.sys.Stdio.eprintln("strata: internal timeline error")
+            1
+        }
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("strata: I/O error on $path: $kind")
+            1
+        }
+        e => {
+            std.sys.Stdio.eprintln("strata: cannot read Git history in $repo_path: $e")
+            1
+        }
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost } {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         let args = std.os.args()
         let repo_path = resolve_repo_path(args)
-        run_app(repo_path)
+        run_app_parallel(repo_path)
     }
 }

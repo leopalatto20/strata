@@ -203,12 +203,16 @@ pub struct Model {
     pub show_arcs: bool
     /// Cached per-file author stats for `author_stats.commit_ix` (recomputed lazily on commit change).
     pub author_stats: Option<strata.cluster.AuthorStats>
+    /// Incremental accumulator backing `author_stats` for O(touched) forward scrubbing.
+    priv author_tracker: strata.cluster.AuthorStatsTracker
     /// Cached k-means cluster map for `clusters.commit_ix` (recomputed lazily on commit change).
     pub clusters: Option<strata.cluster.ClusterMap>
     /// Count of lazy `author_stats` recomputations (for cache verification).
     pub author_stats_builds: u64
     /// Count of lazy `clusters` recomputations (for cache verification).
     pub cluster_builds: u64
+    /// Cached bottom timeline HUD for `state.commit_ix` (avoids per-frame `O(F)` scans in `view`).
+    priv cached_hud: strata.scrubber.CommitHud
     /// Tallest building anywhere in history, for camera fitting.
     priv max_height: f32
     priv scene_key: Option<SceneKey>
@@ -223,6 +227,18 @@ pub fn load(
     let fallback = repo_basename(repo_path)
     let m = Model.new(move t, fallback, viewport_w, viewport_h)?
     m.init_complexity()
+    m
+}
+
+/// Loads like `load`, using `std.tasks.Tasks` workers to parallelize Git history ingestion and
+/// initial HEAD complexity scoring.
+pub fn load_parallel(
+    repo_path: str, viewport_w: f32, viewport_h: f32,
+) -> Model needs { std.sys.Fs, std.tasks.Tasks } fails { strata.IngestError, git.Error, std.sys.IoError } {
+    let t = strata.Timeline.load_parallel(repo_path)?
+    let fallback = repo_basename(repo_path)
+    let m = Model.new(move t, fallback, viewport_w, viewport_h)?
+    m.init_complexity_parallel()
     m
 }
 
@@ -288,9 +304,11 @@ pub fn Model.new(
         coupling,
         show_arcs: false,
         author_stats: .None,
+        author_tracker: strata.cluster.AuthorStatsTracker.new(files),
         clusters: .None,
         author_stats_builds: 0,
         cluster_builds: 0,
+        cached_hud: initial_hud,
         max_height,
         scene_key: .None,
     }
@@ -304,6 +322,16 @@ pub fn Model.new(
 /// and re-fits the camera so tall complex buildings remain framed in the viewport.
 pub fn Model.init_complexity(mut m: Model) needs { std.sys.Fs } {
     let _ = m.complexity.sync_commit(m.timeline, m.state)
+    m.finish_init_complexity()
+}
+
+/// Like `Model.init_complexity`, scoring initial HEAD blobs in parallel across `std.tasks.Tasks`.
+pub fn Model.init_complexity_parallel(mut m: Model) needs { std.sys.Fs, std.tasks.Tasks } {
+    let _ = m.complexity.sync_commit_parallel(m.timeline, m.state)
+    m.finish_init_complexity()
+}
+
+priv fn Model.finish_init_complexity(mut m: Model) {
     let max_h: f32 = strata.lens.MIN_BUILDING_HEIGHT
     for i in 0..m.timeline.peaks.len() {
         let p = m.timeline.peaks[i]
@@ -453,7 +481,8 @@ pub fn Model.ensure_lens_data(mut m: Model) {
     let cix = m.state.commit_ix
     let authors_fresh = if m.author_stats is .Some(a) { a.commit_ix == cix } else { false }
     if !authors_fresh {
-        m.author_stats = .Some(strata.cluster.AuthorStats.compute(m.timeline, cix))
+        m.author_tracker.sync_to(m.timeline.deltas, cix)
+        m.author_stats = .Some(m.author_tracker.snapshot())
         m.author_stats_builds += 1
     }
     if need_clusters {
@@ -514,11 +543,12 @@ pub fn Model.load_commit(mut m: Model) -> bool needs { std.sys.Fs } {
     if ix == m.state.commit_ix {
         return false
     }
-    // `Playback` keeps `ix` in range, so `state_at` cannot fail here; keep the old state if it does.
-    let next = m.timeline.state_at(ix) catch {
+    // `Playback` keeps `ix` in range, so `advance_state` cannot fail here; keep the old state if it does.
+    let next = m.timeline.advance_state(m.state, ix) catch {
         strata.IngestError.CommitOutOfRange { .. } | strata.IngestError.ZeroStride | strata.IngestError.UnbornHead => return false,
     }
     m.state = next
+    m.cached_hud = strata.scrubber.hud_for(m.timeline, m.state, strata.lens.DEFAULT_HEAT_DECAY)
     let _ = m.complexity.sync_commit(m.timeline, m.state)
     let changes: [strata.FileChange] = if ix < m.timeline.deltas.len() {
         m.timeline.deltas[ix].changes.view_of()
@@ -537,8 +567,7 @@ pub fn Model.load_commit(mut m: Model) -> bool needs { std.sys.Fs } {
 /// Retargets the bottom HUD rolling-number odometers to the current `state`.
 /// Returns `.Some(gen)` if a `ScrubMsg.HudTick(gen)` should be scheduled.
 pub fn Model.sync_hud_odometers(mut m: Model) -> Option<u64> {
-    let hud = strata.scrubber.hud_for(m.timeline, m.state, strata.lens.DEFAULT_HEAT_DECAY)
-    m.hud_odometers.set_hud(hud, false)
+    m.hud_odometers.set_hud(m.cached_hud, false)
 }
 
 /// Sets the lens.
@@ -890,9 +919,8 @@ pub fn view(m: Model, mut v: ui.View<Msg>) {
         v.col("shell", ui.Box { h: .Fill }) { mut v =>
             draw_top_bar(m, mut v, win_w)
             draw_viewport(m, mut v, vw, vh)
-            let hud = strata.scrubber.hud_for(m.timeline, m.state, strata.lens.DEFAULT_HEAT_DECAY)
             v.scope("timeline", { move s: strata.scrubber.ScrubMsg => Msg.Scrub(s) }) { mut v =>
-                strata.scrubber.draw_bar(mut v, m.playback, hud, m.hud_odometers, m.sparkline, win_w)
+                strata.scrubber.draw_bar(mut v, m.playback, m.cached_hud, m.hud_odometers, m.sparkline, win_w)
             }
         }
         v.scope("inspector", { move im: strata.inspector.InspectorMsg => Msg.Inspector(im) }) { mut v =>

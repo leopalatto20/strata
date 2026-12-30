@@ -124,6 +124,13 @@ pub struct SceneBuffers {
     priv order: Vec<u32>
     priv order_key: u64
     priv order_valid: bool
+    /// Precomputed Churn Fire RGB table for commit ages `0..256` at `churn_lut_decay`.
+    priv churn_lut: Vec<strata.lens.Rgb>
+    priv churn_lut_decay: u32
+    /// Cached Language lens RGB per `file_id` (populated lazily when Language lens is active).
+    priv lang_colors: Vec<strata.lens.Rgb>
+    priv lang_key: u64
+    priv lang_valid: bool
 }
 
 /// Empty buffers; the first frames grow them.
@@ -139,6 +146,11 @@ pub fn SceneBuffers.new() -> SceneBuffers {
         order: [],
         order_key: 0,
         order_valid: false,
+        churn_lut: [],
+        churn_lut_decay: 0,
+        lang_colors: [],
+        lang_key: 0,
+        lang_valid: false,
     }
 }
 
@@ -156,6 +168,11 @@ pub fn SceneBuffers.with_capacity(buildings: u64, districts: u64) -> SceneBuffer
         order: Vec.with_capacity(buildings),
         order_key: 0,
         order_valid: false,
+        churn_lut: Vec.with_capacity(CHURN_LUT_LEN),
+        churn_lut_decay: 0,
+        lang_colors: Vec.with_capacity(buildings),
+        lang_key: 0,
+        lang_valid: false,
     }
 }
 
@@ -174,6 +191,11 @@ pub fn SceneBuffers.with_order_from(src: SceneBuffers, buildings: u64, districts
         order: src.order.clone(),
         order_key: src.order_key,
         order_valid: src.order_valid,
+        churn_lut: src.churn_lut.clone(),
+        churn_lut_decay: src.churn_lut_decay,
+        lang_colors: src.lang_colors.clone(),
+        lang_key: src.lang_key,
+        lang_valid: src.lang_valid,
     }
 }
 
@@ -232,15 +254,19 @@ pub fn render_scene_with(
         return stats
     }
     ensure_order(mut buf, layout)
+    ensure_lens_caches(mut buf, paths, params)
 
     emit_districts(mut buf, layout, params)
     collect_buildings(mut buf, layout, state, params)
+    let cx = params.viewport_w * 0.5 + params.cam.pan_x
+    let cy = params.viewport_h * 0.5 + params.cam.pan_y
+    let zoom = params.cam.zoom
     let shadow_black = strata.lens.Rgb.hex(0x000000)
     let shadow_core = shadow_black.to_color(SHADOW_ALPHA)
     let shadow_edge = shadow_black.to_color(SHADOW_ALPHA * 0.5)
     let shadow_clear = shadow_black.to_color(0.0)
     for k in 0..buf.prisms.len() {
-        emit_shadow(mut buf.tris, params, buf.prisms[k], shadow_core, shadow_edge, shadow_clear)
+        emit_shadow_fast(mut buf.tris, cx, cy, zoom, buf.prisms[k], shadow_core, shadow_edge, shadow_clear)
     }
     for k in 0..buf.prisms.len() {
         let prism = buf.prisms[k]
@@ -253,29 +279,19 @@ pub fn render_scene_with(
         }
         let contention = if fid < authors.len() { authors[fid].contention } else { 0.0 }
         let cluster_id = if fid < clusters.len() { clusters[fid] } else { strata.cluster.NO_CLUSTER }
-        let base = if fid < paths.len() {
-            strata.lens.lens_rgb_for(
-                params.lens,
-                paths[fid],
-                entry.last_touched_commit,
-                state.commit_ix,
-                params.heat_decay,
-                primary_author,
-                contention,
-                cluster_id,
-            )
-        } else {
-            strata.lens.lens_rgb_for(
-                params.lens,
-                "",
-                entry.last_touched_commit,
-                state.commit_ix,
-                params.heat_decay,
-                primary_author,
-                contention,
-                cluster_id,
-            )
-        }
+        let base = fast_lens_rgb(
+            buf.churn_lut.view_of(),
+            buf.lang_colors.view_of(),
+            params.lens,
+            fid,
+            paths,
+            entry.last_touched_commit,
+            state.commit_ix,
+            params.heat_decay,
+            primary_author,
+            contention,
+            cluster_id,
+        )
         let in_district = if params.focus is .District(d) {
             district_within(layout, prism.district_id, d)
         } else {
@@ -288,7 +304,7 @@ pub fn render_scene_with(
         } else {
             raw_shades
         }
-        emit_prism(mut buf.tris, params, prism, shades)
+        emit_prism_fast(mut buf.tris, cx, cy, zoom, prism, shades)
     }
 
     let pads = buf.districts.len()
@@ -349,15 +365,19 @@ pub fn render_scene_animated_with(
         return stats
     }
     ensure_order(mut buf, layout)
+    ensure_lens_caches(mut buf, paths, params)
 
     emit_districts(mut buf, layout, params)
     collect_buildings_animated(mut buf, layout, state, params, complexity_factors, anim)
+    let cx = params.viewport_w * 0.5 + params.cam.pan_x
+    let cy = params.viewport_h * 0.5 + params.cam.pan_y
+    let zoom = params.cam.zoom
     let shadow_black = strata.lens.Rgb.hex(0x000000)
     let shadow_core = shadow_black.to_color(SHADOW_ALPHA)
     let shadow_edge = shadow_black.to_color(SHADOW_ALPHA * 0.5)
     let shadow_clear = shadow_black.to_color(0.0)
     for k in 0..buf.prisms.len() {
-        emit_shadow(mut buf.tris, params, buf.prisms[k], shadow_core, shadow_edge, shadow_clear)
+        emit_shadow_fast(mut buf.tris, cx, cy, zoom, buf.prisms[k], shadow_core, shadow_edge, shadow_clear)
     }
     for k in 0..buf.prisms.len() {
         let prism = buf.prisms[k]
@@ -372,29 +392,19 @@ pub fn render_scene_animated_with(
                 entry.last_author_id
             }
             let cluster_id = if fid < clusters.len() { clusters[fid] } else { strata.cluster.NO_CLUSTER }
-            if fid < paths.len() {
-                strata.lens.lens_rgb_for(
-                    params.lens,
-                    paths[fid],
-                    entry.last_touched_commit,
-                    state.commit_ix,
-                    params.heat_decay,
-                    primary_author,
-                    contention,
-                    cluster_id,
-                )
-            } else {
-                strata.lens.lens_rgb_for(
-                    params.lens,
-                    "",
-                    entry.last_touched_commit,
-                    state.commit_ix,
-                    params.heat_decay,
-                    primary_author,
-                    contention,
-                    cluster_id,
-                )
-            }
+            fast_lens_rgb(
+                buf.churn_lut.view_of(),
+                buf.lang_colors.view_of(),
+                params.lens,
+                fid,
+                paths,
+                entry.last_touched_commit,
+                state.commit_ix,
+                params.heat_decay,
+                primary_author,
+                contention,
+                cluster_id,
+            )
         } else if fid < anim.slots.len() {
             // Deleted building collapsing into the ground: keep its last tone, gently dimmed.
             strata.lens.Rgb.mix(anim.slots[fid].last_rgb, strata.lens.Rgb.hex(strata.lens.BACKGROUND_RGB), 0.35)
@@ -419,7 +429,7 @@ pub fn render_scene_animated_with(
         } else {
             raw_shades
         }
-        emit_prism(mut buf.tris, params, prism, shades)
+        emit_prism_fast(mut buf.tris, cx, cy, zoom, prism, shades)
     }
 
     let pads = buf.districts.len()
@@ -478,6 +488,8 @@ pub struct BuildingAnimator {
     /// Monotonically bumped whenever `snap_to`, `retarget`, `trigger_burst`, or `step` changes state.
     pub revision: u64
     priv active: bool
+    /// Indices of slots with active height or burst motion, so `step` runs in `O(moving)`.
+    priv active_slots: Vec<u32>
 }
 
 /// Creates a resting animator sized for `file_count` files.
@@ -486,6 +498,7 @@ pub fn BuildingAnimator.new(file_count: u64) -> BuildingAnimator {
         slots: Vec.filled(file_count, BuildingAnim.empty()),
         revision: 0,
         active: false,
+        active_slots: [],
     }
 }
 
@@ -525,9 +538,13 @@ pub fn BuildingAnimator.trigger_burst(mut anim: BuildingAnimator, file_id: u32, 
         return
     }
     let slot = anim.slots[ix]
+    let was_moving = motion.moving(slot.height) || motion.moving(slot.burst)
     let next_x = std.f32.max(slot.burst.x, clamped)
     slot.burst = motion.Value { x: next_x, v: 0.0, to: 0.0 }
     anim.slots[ix] = slot
+    if !was_moving {
+        anim.active_slots.push(file_id)
+    }
     anim.active = true
     anim.revision += 1
 }
@@ -601,6 +618,7 @@ pub fn BuildingAnimator.snap_to(
             prev_lines: e.lines,
         }
     }
+    anim.active_slots.clear()
     anim.active = false
     anim.revision += 1
 }
@@ -642,6 +660,7 @@ pub fn BuildingAnimator.retarget(
     }
 
     // `state.entries` is sorted by ascending `file_id`, so a single linear cursor avoids O(F log L).
+    anim.active_slots.clear()
     let e_cursor: u64 = 0
     let e_len = state.entries.len()
     for i in 0..anim.slots.len() {
@@ -680,6 +699,7 @@ pub fn BuildingAnimator.retarget(
         }
         if motion.moving(slot.height) || motion.moving(slot.burst) {
             any_moving = true
+            anim.active_slots.push(fid)
         }
         anim.slots[i] = slot
     }
@@ -695,14 +715,17 @@ pub fn BuildingAnimator.step(mut anim: BuildingAnimator, dt: f32) -> bool {
     if !anim.active || !(dt > 0.0) || !std.f32.is_finite(dt) {
         return anim.active
     }
-    let any_moving = false
-    for i in 0..anim.slots.len() {
+    let write: u64 = 0
+    for k in 0..anim.active_slots.len() {
+        let fid = anim.active_slots[k]
+        let i = fid.to_u64()
         let slot = anim.slots[i]
         let h_moving = motion.moving(slot.height)
         let b_moving = motion.moving(slot.burst)
         if !h_moving && !b_moving {
             continue
         }
+        let slot_moving = false
         if h_moving {
             let sp = match slot.kind {
                 .Rising => RISE_SPRING
@@ -719,7 +742,7 @@ pub fn BuildingAnimator.step(mut anim: BuildingAnimator, dt: f32) -> bool {
             if !still {
                 slot.kind = .Idle
             } else {
-                any_moving = true
+                slot_moving = true
             }
         }
         if b_moving {
@@ -728,14 +751,21 @@ pub fn BuildingAnimator.step(mut anim: BuildingAnimator, dt: f32) -> bool {
                 slot.burst.x = 0.0
             }
             if still_b {
-                any_moving = true
+                slot_moving = true
             }
         }
         anim.slots[i] = slot
+        if slot_moving {
+            anim.active_slots[write] = fid
+            write += 1
+        }
     }
-    anim.active = any_moving
+    while anim.active_slots.len() > write {
+        let _ = anim.active_slots.pop() catch { NotFound => break }
+    }
+    anim.active = write > 0
     anim.revision += 1
-    any_moving
+    anim.active
 }
 
 /// Whether district `id` is `ancestor` or nested anywhere inside it.
@@ -1046,28 +1076,36 @@ priv fn emit_districts(mut buf: SceneBuffers, layout: strata.layout.CityLayout, 
 
 /// Emits a ground quad from the building's far corner reaching past its front edges, fading
 /// from `SHADOW_ALPHA` under the building to clear at the far front corner.
-priv fn emit_shadow(
+priv fn emit_shadow_fast(
     mut tris: Vec<ui.engine.TriInst>,
-    params: SceneParams,
+    cx: f32,
+    cy: f32,
+    zoom: f32,
     p: strata.iso.Prism,
     core: ui.Color,
     edge: ui.Color,
     clear: ui.Color,
 ) {
-    let vw = params.viewport_w
-    let vh = params.viewport_h
     let short_side = std.f32.min(p.w, p.h)
     let reach = std.f32.min(
         std.f32.max(p.height * SHADOW_REACH_PER_HEIGHT, MIN_SHADOW_REACH),
         short_side * MAX_SHADOW_REACH_FRAC,
     )
-    let x1 = p.x + p.w + reach
-    let y1 = p.y + p.h + reach
+    let sw = (p.w + reach) * zoom
+    let sh = (p.h + reach) * zoom
+    let sw_y = sw * strata.iso.ISO_Y_SCALE
+    let sh_y = sh * strata.iso.ISO_Y_SCALE
+    let ax = cx + (p.x - p.y) * zoom
+    let ay = cy + (p.x + p.y) * strata.iso.ISO_Y_SCALE * zoom
+    let bx = ax + sw
+    let by = ay + sw_y
+    let dx = ax - sh
+    let dy = ay + sh_y
     let q = strata.iso.Quad {
-        a: strata.iso.project(params.cam, vw, vh, p.x, p.y, 0.0),
-        b: strata.iso.project(params.cam, vw, vh, x1, p.y, 0.0),
-        c: strata.iso.project(params.cam, vw, vh, x1, y1, 0.0),
-        d: strata.iso.project(params.cam, vw, vh, p.x, y1, 0.0),
+        a: strata.iso.Vec2 { x: ax, y: ay },
+        b: strata.iso.Vec2 { x: bx, y: by },
+        c: strata.iso.Vec2 { x: bx - sh, y: by + sh_y },
+        d: strata.iso.Vec2 { x: dx, y: dy },
     }
     push_quad(mut tris, q, core, edge, clear, edge, QUAD_TRI1_FLAGS, QUAD_TRI2_FLAGS)
 }
@@ -1076,28 +1114,145 @@ priv fn emit_shadow(
 ///
 /// Edges shared between two faces of the same building get exact coverage; only the outer
 /// silhouette keeps antialiasing.
-priv fn emit_prism(
+priv fn emit_prism_fast(
     mut tris: Vec<ui.engine.TriInst>,
-    params: SceneParams,
+    cx: f32,
+    cy: f32,
+    zoom: f32,
     p: strata.iso.Prism,
     s: strata.lens.FaceShades,
 ) {
-    let faces = strata.iso.project_prism_faces(params.cam, params.viewport_w, params.viewport_h, p)
+    let wz = p.w * zoom
+    let hz = p.h * zoom
+    let wy = wz * strata.iso.ISO_Y_SCALE
+    let hy = hz * strata.iso.ISO_Y_SCALE
+    let dz = p.height * zoom
+    let t00x = cx + (p.x - p.y) * zoom
+    let t00y = cy + ((p.x + p.y) * strata.iso.ISO_Y_SCALE - p.height) * zoom
+    let t10x = t00x + wz
+    let t10y = t00y + wy
+    let t01x = t00x - hz
+    let t01y = t00y + hy
+    let t11x = t10x - hz
+    let t11y = t10y + hy
+
+    let t00 = strata.iso.Vec2 { x: t00x, y: t00y }
+    let t10 = strata.iso.Vec2 { x: t10x, y: t10y }
+    let t11 = strata.iso.Vec2 { x: t11x, y: t11y }
+    let t01 = strata.iso.Vec2 { x: t01x, y: t01y }
+    let b10 = strata.iso.Vec2 { x: t10x, y: t10y + dz }
+    let b11 = strata.iso.Vec2 { x: t11x, y: t11y + dz }
+    let b01 = strata.iso.Vec2 { x: t01x, y: t01y + dz }
+
     let ab = ui.engine.TRI_SHARP_AB
     let bc = ui.engine.TRI_SHARP_BC
     let ca = ui.engine.TRI_SHARP_CA
 
     // Roof `t00 t10 t11 t01`: `t10 t11` meets the right wall, `t11 t01` the left wall.
     let top_side = s.top_side.to_color(1.0)
-    push_quad(mut tris, faces.top, s.top_back.to_color(1.0), top_side, s.top_front.to_color(1.0), top_side, ca | bc, ab | bc)
+    push_quad(
+        mut tris,
+        strata.iso.Quad { a: t00, b: t10, c: t11, d: t01 },
+        s.top_back.to_color(1.0), top_side, s.top_front.to_color(1.0), top_side,
+        ca | bc, ab | bc,
+    )
 
     // Left wall `t01 t11 b11 b01`: `t01 t11` meets the roof, `t11 b11` the right wall.
     let left_top = s.left_top.to_color(1.0)
     let left_base = s.left_base.to_color(1.0)
-    push_quad(mut tris, faces.left, left_top, left_top, left_base, left_base, ab | bc | ca, ab)
+    push_quad(
+        mut tris,
+        strata.iso.Quad { a: t01, b: t11, c: b11, d: b01 },
+        left_top, left_top, left_base, left_base,
+        ab | bc | ca, ab,
+    )
 
     // Right wall `t11 t10 b10 b11`: `t11 t10` meets the roof, `b11 t11` the left wall.
     let right_top = s.right_top.to_color(1.0)
     let right_base = s.right_base.to_color(1.0)
-    push_quad(mut tris, faces.right, right_top, right_top, right_base, right_base, ab | ca, ab | ca)
+    push_quad(
+        mut tris,
+        strata.iso.Quad { a: t11, b: t10, c: b10, d: b11 },
+        right_top, right_top, right_base, right_base,
+        ab | ca, ab | ca,
+    )
+}
+
+/// Number of commit ages cached in `SceneBuffers.churn_lut`.
+priv const CHURN_LUT_LEN: u64 = 256
+
+@overflow(wrap)
+priv fn paths_key(paths: [str]) -> u64 {
+    let n = paths.len()
+    let h: u64 = mix_key(0xCBF29CE484222325, n)
+    if n > 0 {
+        h = mix_key(h, paths[0].len())
+        h = mix_key(h, paths[n - 1].len())
+        h = mix_key(h, paths[n / 2].len())
+    }
+    h
+}
+
+/// Keeps `buf.churn_lut` and `buf.lang_colors` warm for O(1) per-building color lookup.
+priv fn ensure_lens_caches(mut buf: SceneBuffers, paths: [str], params: SceneParams) {
+    match params.lens {
+        .ChurnFire => {
+            let decay_bits = params.heat_decay.to_bits()
+            if buf.churn_lut.len() != CHURN_LUT_LEN || buf.churn_lut_decay != decay_bits {
+                buf.churn_lut.clear()
+                for age in 0..CHURN_LUT_LEN {
+                    buf.churn_lut.push(strata.lens.heat_rgb(strata.lens.heat(age, params.heat_decay)))
+                }
+                buf.churn_lut_decay = decay_bits
+            }
+        }
+        .Language => {
+            let key = paths_key(paths)
+            if !buf.lang_valid || buf.lang_key != key || buf.lang_colors.len() != paths.len() {
+                buf.lang_colors.clear()
+                for p in paths {
+                    buf.lang_colors.push(strata.lens.language_rgb(p))
+                }
+                buf.lang_key = key
+                buf.lang_valid = true
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn fast_lens_rgb(
+    churn_lut: [strata.lens.Rgb],
+    lang_colors: [strata.lens.Rgb],
+    lens: strata.lens.LensKind,
+    fid: u64,
+    paths: [str],
+    last_touched_commit: u64,
+    commit_ix: u64,
+    decay: f32,
+    primary_author: u32,
+    contention: f32,
+    cluster_id: u32,
+) -> strata.lens.Rgb {
+    match lens {
+        .ChurnFire => {
+            let age = strata.lens.commit_age(last_touched_commit, commit_ix)
+            if age < churn_lut.len() {
+                churn_lut[age]
+            } else {
+                strata.lens.churn_rgb(last_touched_commit, commit_ix, decay)
+            }
+        }
+        .Language => {
+            if fid < lang_colors.len() {
+                lang_colors[fid]
+            } else if fid < paths.len() {
+                strata.lens.language_rgb(paths[fid])
+            } else {
+                strata.lens.Rgb.hex(strata.lens.UNKNOWN_LANG_RGB)
+            }
+        }
+        .Authors => strata.lens.author_rgb(primary_author, contention)
+        .Clusters => strata.lens.cluster_rgb(cluster_id)
+    }
 }
