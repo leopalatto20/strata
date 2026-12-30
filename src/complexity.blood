@@ -604,6 +604,146 @@ pub fn ComplexityCache.score_blob(
     m
 }
 
+/// Like `ComplexityCache.sync_commit`, fanning out cache-miss blob reads and AST scoring across
+/// `std.tasks.Tasks` workers when multiple uncached blobs need scoring (e.g. initial HEAD load).
+pub fn ComplexityCache.sync_commit_parallel(
+    mut c: ComplexityCache,
+    timeline: strata.Timeline,
+    state: strata.CommitState,
+    budget: u64 = DEFAULT_SYNC_BUDGET,
+) -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    if timeline.repo_root.is_empty() || state.commit_ix >= timeline.commits.len() {
+        return 0
+    }
+    if c.synced_commit is .Some(prev) {
+        if prev == state.commit_ix {
+            return 0
+        }
+    }
+    let workers = std.tasks.Tasks.width()
+    if workers <= 1 || budget < 8 {
+        return c.sync_commit(timeline, state, budget)
+    }
+
+    // Collect up to `budget` cache-miss blobs with known OIDs; apply cache hits immediately.
+    let updated: u64 = 0
+    let pending: Vec<(u32, git.Oid)> = []
+    let pending_oids: Set<git.Oid> = Set.new()
+    let has_unknown_blob = false
+    let hit_budget = for e in state.entries {
+        let fid = e.file_id
+        let ix = fid.to_u64()
+        if ix >= c.factors.len() || ix >= timeline.files.len() {
+            continue
+        }
+        let .Some(oid) = timeline.blob_oid(e.blob_id) else {
+            has_unknown_blob = true
+            continue
+        }
+        if c.by_oid.get_cloned(oid) is .Some(cached) {
+            c.cache_hits += 1
+            let prev = c.factors[ix]
+            c.set_metrics(fid, cached)
+            if c.factors[ix] != prev {
+                updated += 1
+            }
+            continue
+        }
+        if pending.len() >= budget {
+            break true
+        }
+        if pending_oids.insert(oid) {
+            pending.push((fid, oid))
+        }
+    } else { false }
+
+    if has_unknown_blob || pending.len() < 8 {
+        return updated + c.sync_commit(timeline, state, budget)
+    }
+
+    let p_len = pending.len()
+    let w = std.num.min(workers, std.num.max(p_len / 4, 1))
+    let repo_root = timeline.repo_root
+    let paths = timeline.files.view_of()
+
+    let scored_chunks: Vec<Vec<(u32, git.Oid, ComplexityMetrics)>> = scope {
+        let tasks: Vec<std.tasks.Task<Vec<(u32, git.Oid, ComplexityMetrics)>, std.tasks.NoError>> = Vec.new_linear()
+        for wid in 0..w {
+            let start = wid * p_len / w
+            let end = (wid + 1) * p_len / w
+            tasks.push_linear(fork {
+                let out: Vec<(u32, git.Oid, ComplexityMetrics)> = Vec.with_capacity(end - start)
+                let opened: Option<git.object.Store> = try open_store_for_complexity(repo_root)
+                if move opened is .Some(store) {
+                    let scorer = AstScorer.new()
+                    for i in start..end {
+                        let (fid, oid) = pending[i]
+                        let path = paths[fid.to_u64()]
+                        let m_opt: Option<ComplexityMetrics> = try score_blob_for_complexity(mut store, mut scorer, oid, path)
+                        let m = m_opt ?? ComplexityMetrics.neutral(0)
+                        out.push((fid, oid, m))
+                    }
+                }
+                out
+            })
+        }
+        let all: Vec<Vec<(u32, git.Oid, ComplexityMetrics)>> = Vec.with_capacity(w)
+        tasks.drain_with { move t => all.push(t.join_ok()) }
+        all
+    }
+
+    for chunk in scored_chunks {
+        for item in chunk {
+            let (fid, oid, m) = item
+            c.by_oid.insert(oid, m)
+            c.parse_count += 1
+            let ix = fid.to_u64()
+            let prev = c.factors[ix]
+            c.set_metrics(fid, m)
+            if c.factors[ix] != prev {
+                updated += 1
+            }
+        }
+    }
+
+    // Apply any duplicate OIDs in `state.entries` that were skipped while deduplicating `pending`.
+    for e in state.entries {
+        let fid = e.file_id
+        let ix = fid.to_u64()
+        if ix >= c.factors.len() || c.metrics[ix].is_some() {
+            continue
+        }
+        if timeline.blob_oid(e.blob_id) is .Some(oid) {
+            if c.by_oid.get_cloned(oid) is .Some(cached) {
+                let prev = c.factors[ix]
+                c.set_metrics(fid, cached)
+                if c.factors[ix] != prev {
+                    updated += 1
+                }
+            }
+        }
+    }
+
+    c.synced_commit = if hit_budget { .None } else { .Some(state.commit_ix) }
+    updated
+}
+
+priv fn open_store_for_complexity(
+    repo_root: str,
+) -> git.object.Store needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo = git.open(repo_root)?
+    git.object.Store.open(repo)?
+}
+
+priv fn score_blob_for_complexity(
+    mut store: git.object.Store, mut scorer: AstScorer, oid: git.Oid, path: str,
+) -> ComplexityMetrics needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    match read_blob_bounded(mut store, oid)? {
+        .Some(data) => scorer.score(path, data.view_of()),
+        .None => ComplexityMetrics.neutral(0),
+    }
+}
+
 /// Lazily updates `factors` for `commit_ix` from `timeline`'s Git object store, scoring at most
 /// `budget` newly encountered blobs so scrubbing stays responsive.
 ///

@@ -197,7 +197,24 @@ pub fn heat_rgb(h: f32) -> Rgb {
 
 /// Churn Fire color of a file last touched at `last_touched_commit`, seen from `commit_ix`.
 pub fn churn_rgb(last_touched_commit: u64, commit_ix: u64, decay: f32) -> Rgb {
-    heat_rgb(heat_at(last_touched_commit, commit_ix, decay))
+    let age = commit_age(last_touched_commit, commit_ix)
+    if decay == DEFAULT_HEAT_DECAY {
+        return churn_rgb_default_age(age)
+    }
+    heat_rgb(heat(age, decay))
+}
+
+/// Fast Churn Fire color for `DEFAULT_HEAT_DECAY` (`24.0`): beyond `age >= 192`,
+/// `exp(-age / 24.0) < 0.00034`, which rounds to exact `FIRE_OBSIDIAN` (`0x262A33`), avoiding
+/// `std.f64.exp` for all cold files.
+pub fn churn_rgb_default_age(age: u64) -> Rgb {
+    if age == 0 {
+        return Rgb.hex(FIRE_MOLTEN)
+    }
+    if age >= 192 {
+        return Rgb.hex(FIRE_OBSIDIAN)
+    }
+    heat_rgb(heat(age, DEFAULT_HEAT_DECAY))
 }
 
 // ---------------------------------------------------------------------------------------------

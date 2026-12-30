@@ -177,6 +177,55 @@ pub fn Timeline.load(path: str) -> Timeline needs { std.sys.Fs } fails { IngestE
     Timeline.load_with_stride(path, KEYFRAME_STRIDE)?
 }
 
+/// Minimum commit count before `Timeline.load_with_stride` fans out across worker threads.
+priv const PARALLEL_MIN_COMMITS: u64 = 8
+
+/// Minimum unique added/modified blobs in a single commit to fan out blob reads across workers.
+priv const PARALLEL_BIG_COMMIT_BLOBS: u64 = 64
+
+/// Maximum number of parsed trees kept in a worker's `TreeCache` before clearing.
+priv const MAX_TREE_CACHE_ENTRIES: u64 = 4096
+
+/// Loads the first-parent history of the repository containing `path` in parallel across
+/// `std.tasks.Tasks` workers, using `KEYFRAME_STRIDE`.
+pub fn Timeline.load_parallel(
+    path: str,
+) -> Timeline needs { std.sys.Fs, std.tasks.Tasks } fails { IngestError, git.Error, std.sys.IoError } {
+    Timeline.load_with_stride_parallel(path, KEYFRAME_STRIDE)?
+}
+
+/// Loads like `Timeline.load_with_stride`, fanning out tree diffing, blob decompression, and
+/// line diffing across `std.tasks.Tasks` workers when the repository has enough commits.
+pub fn Timeline.load_with_stride_parallel(
+    path: str, stride: u64,
+) -> Timeline needs { std.sys.Fs, std.tasks.Tasks } fails { IngestError, git.Error, std.sys.IoError } {
+    if stride == 0 { fail IngestError.ZeroStride }
+    let repo = git.open(path)?
+    let .Some(head) = git.refs.resolve_head(repo)? else { fail IngestError.UnbornHead }
+    let store = git.object.Store.open(repo)?
+    let walk = git.rev.Walk.new(git.rev.WalkOptions {
+        order: git.rev.SortOrder.Topo,
+        first_parent: true,
+        max_visited: std.u64.MAX,
+    })
+    walk.push(head)
+    let entries = walk.walk(mut store)?
+    let n = entries.len()
+
+    let workers = std.tasks.Tasks.width()
+    if workers > 1 && n >= PARALLEL_MIN_COMMITS {
+        let w = std.num.min(workers, std.num.max(n / 4, 1))
+        if w > 1 {
+            let tree_oids: Vec<git.Oid> = Vec.with_capacity(n)
+            for k in 0..n {
+                tree_oids.push(entries[n - 1 - k].commit.tree)
+            }
+            return load_parallel_entries(path, repo.root, entries, tree_oids, stride, w)?
+        }
+    }
+    load_sequential_entries(repo.root, mut store, entries, stride)?
+}
+
 /// Loads like `Timeline.load` with a custom keyframe stride (must be at least 1).
 pub fn Timeline.load_with_stride(
     path: str, stride: u64,
@@ -192,7 +241,13 @@ pub fn Timeline.load_with_stride(
     })
     walk.push(head)
     let entries = walk.walk(mut store)?
+    load_sequential_entries(repo.root, mut store, entries, stride)?
+}
 
+priv fn load_sequential_entries(
+    repo_root: str, mut store: git.object.Store, entries: Vec<git.rev.Entry>, stride: u64,
+) -> Timeline needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let n = entries.len()
     let b = Builder {
         files: [],
         file_ids: Map.new(),
@@ -206,16 +261,16 @@ pub fn Timeline.load_with_stride(
         live_blob_bytes: 0,
         facts: Map.new(),
     }
-    let commits: Vec<CommitMeta> = Vec.with_capacity(entries.len())
+    let tree_cache = TreeCache.new()
+    let commits: Vec<CommitMeta> = Vec.with_capacity(n)
     let keyframes: Vec<Keyframe> = []
-    let deltas: Vec<CommitDelta> = Vec.with_capacity(entries.len())
+    let deltas: Vec<CommitDelta> = Vec.with_capacity(n)
     let prev_tree: Option<git.Oid> = .None
-    let n = entries.len()
     for k in 0..n {
         let e = entries[n - 1 - k]
         let ix = k
         let author_id = intern(mut b.authors, mut b.author_ids, e.commit.author.name)
-        let diffs = git.diff.diff_trees(mut store, prev_tree, .Some(e.commit.tree), git.diff.TreeDiffOptions.default())?
+        let diffs = diff_trees_cached(mut store, mut tree_cache, prev_tree, .Some(e.commit.tree))?
         let changes = classify(mut b, mut store, diffs)?
         apply_changes(mut b.live, changes, ix, author_id)
         let added: u64 = 0
@@ -249,7 +304,7 @@ pub fn Timeline.load_with_stride(
         prev_tree = .Some(e.commit.tree)
     }
     Timeline {
-        repo_root: repo.root.clone(),
+        repo_root: repo_root.clone(),
         commits,
         files: b.files,
         authors: b.authors,
@@ -299,6 +354,65 @@ pub fn Timeline.state_at(t: Timeline, commit_ix: u64) -> CommitState fails { Ing
         apply_changes(mut slots, d.changes, i, d.author_id)
     }
     CommitState { commit_ix, entries: compact(slots) }
+}
+
+/// Advances `state` to `commit_ix`, reusing `state.entries` when stepping forward within fewer
+/// deltas than a keyframe replay, and falling back to `Timeline.state_at` otherwise.
+pub fn Timeline.advance_state(t: Timeline, state: CommitState, commit_ix: u64) -> CommitState fails { IngestError } {
+    if commit_ix >= t.commits.len() {
+        fail IngestError.CommitOutOfRange { ix: commit_ix, len: t.commits.len() }
+    }
+    if commit_ix == state.commit_ix {
+        return CommitState { commit_ix, entries: state.entries.clone() }
+    }
+    if commit_ix == state.commit_ix + 1 {
+        let d = t.deltas[commit_ix]
+        let only_modify = for c in d.changes {
+            if c.kind != ChangeKind.Modify { break false }
+        } else { true }
+        if only_modify {
+            let entries = state.entries.clone()
+            let all_hit = for c in d.changes {
+                if find_entry_ix(entries.view_of(), c.file_id) is .Some(pos) {
+                    let prev = entries[pos]
+                    entries[pos] = touched(c, commit_ix, d.author_id, prev.churn_count + 1)
+                } else {
+                    break false
+                }
+            } else { true }
+            if all_hit {
+                return CommitState { commit_ix, entries }
+            }
+        }
+    }
+    let kf_dist = commit_ix % t.stride
+    if commit_ix > state.commit_ix && (commit_ix - state.commit_ix) <= kf_dist {
+        let slots: Vec<Option<FileEntry>> = Vec.filled(t.files.len(), .None)
+        for e in state.entries { slots[e.file_id.to_u64()] = .Some(e) }
+        for i in state.commit_ix + 1..=commit_ix {
+            let d = t.deltas[i]
+            apply_changes(mut slots, d.changes, i, d.author_id)
+        }
+        return CommitState { commit_ix, entries: compact(slots) }
+    }
+    t.state_at(commit_ix)?
+}
+
+priv fn find_entry_ix(entries: [FileEntry], file_id: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let f = entries[mid].file_id
+        if f < file_id {
+            lo = mid + 1
+        } else if f > file_id {
+            hi = mid
+        } else {
+            return .Some(mid)
+        }
+    }
+    .None
 }
 
 /// The live files at `commit_ix`, rebuilt by replaying every delta from the root commit.
@@ -469,6 +583,9 @@ priv fn blob_facts_and_data(
 }
 
 /// Lines added and deleted between `old_bytes` and `new_bytes`; `(0, 0)` when binary.
+///
+/// Strips identical leading and trailing whole lines before invoking `git.diff.diff_blobs`,
+/// shrinking localized edits in large files to only the changed middle hunk.
 priv fn line_stats_from_bytes(old_bytes: [u8], new_bytes: [u8], new_facts: BlobFacts) -> (u64, u64) {
     if (new_facts.bytes > 0 && new_facts.lines == 0) || looks_binary(old_bytes) {
         return (0, 0)
@@ -479,8 +596,78 @@ priv fn line_stats_from_bytes(old_bytes: [u8], new_bytes: [u8], new_facts: BlobF
     if new_bytes.len() == 0 {
         return (0, count_lines(old_bytes))
     }
-    let d = git.diff.diff_blobs(old_bytes, new_bytes, 0)
+
+    // Trim common prefix up to the last complete '\n'-terminated line.
+    let min_len = std.num.min(old_bytes.len(), new_bytes.len())
+    let p: u64 = 0
+    let prefix_line_end: u64 = 0
+    while p < min_len && old_bytes[p] == new_bytes[p] {
+        if old_bytes[p] == '\n' {
+            prefix_line_end = p + 1
+        }
+        p += 1
+    }
+    if p == old_bytes.len() && p == new_bytes.len() {
+        return (0, 0)
+    }
+
+    let a_start = prefix_line_end
+    let b_start = prefix_line_end
+    let a_end = old_bytes.len()
+    let b_end = new_bytes.len()
+
+    // Trim common suffix strictly bounded by a '\n' in both remaining slices.
+    let rem_a = a_end - a_start
+    let rem_b = b_end - b_start
+    let max_suf = std.num.min(rem_a, rem_b)
+    let s: u64 = 0
+    let suf_line_len: u64 = 0
+    while s < max_suf && old_bytes[a_end - 1 - s] == new_bytes[b_end - 1 - s] {
+        s += 1
+        let a_prev = a_end - s
+        let b_prev = b_end - s
+        if a_prev > a_start && b_prev > b_start
+            && old_bytes[a_prev - 1] == '\n' && new_bytes[b_prev - 1] == '\n' {
+            suf_line_len = s
+        }
+    }
+    // Also handle the case where the entire shorter remainder is a '\n'-preceded suffix of the longer.
+    if s == max_suf && max_suf > 0 {
+        let a_prev = a_end - s
+        let b_prev = b_end - s
+        let a_at_line = a_prev == a_start || old_bytes[a_prev - 1] == '\n'
+        let b_at_line = b_prev == b_start || new_bytes[b_prev - 1] == '\n'
+        if a_at_line && b_at_line {
+            // Only valid if the non-empty prefix before the trimmed remainder ends with '\n'.
+            let a_ok = a_prev == a_start || old_bytes[a_prev - 1] == '\n'
+            let b_ok = b_prev == b_start || new_bytes[b_prev - 1] == '\n'
+            if a_ok && b_ok {
+                suf_line_len = s
+            }
+        }
+    }
+
+    let a_hi = a_end - suf_line_len
+    let b_hi = b_end - suf_line_len
+    let a_mid = old_bytes[a_start..a_hi]
+    let b_mid = new_bytes[b_start..b_hi]
+
+    if a_mid.len() == 0 {
+        return (count_lines_text(b_mid), 0)
+    }
+    if b_mid.len() == 0 {
+        return (0, count_lines_text(a_mid))
+    }
+
+    let d = git.diff.diff_blobs(a_mid, b_mid, 0)
     if d.is_binary { (0, 0) } else { (d.stats.added, d.stats.deleted) }
+}
+
+priv fn count_lines_text(data: [u8]) -> u64 {
+    let n = data.len()
+    if n == 0 { return 0 }
+    let lines = std.bytes.count_byte(data, '\n')
+    if data[n - 1] != '\n' { lines + 1 } else { lines }
 }
 
 /// Turns one commit's tree diff into `FileChange`s, pairing exact renames.
@@ -669,4 +856,695 @@ priv fn compact(slots: Vec<Option<FileEntry>>) -> Vec<FileEntry> {
         if s is .Some(e) { out.push(e) }
     }
     out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cached tree diffing
+// ---------------------------------------------------------------------------------------------
+
+priv struct TreeCache {
+    priv trees: Map<git.Oid, git.object.Tree>
+}
+
+priv fn TreeCache.new() -> TreeCache {
+    TreeCache { trees: Map.new() }
+}
+
+priv fn TreeCache.get_or_read(
+    mut cache: TreeCache, mut store: git.object.Store, oid: git.Oid,
+) -> git.object.Tree needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if cache.trees.get_view(oid) is .Some(t) {
+        return clone_tree(t)
+    }
+    let tree = store.read_tree(oid)?
+    if cache.trees.len() >= MAX_TREE_CACHE_ENTRIES {
+        cache.trees = Map.new()
+    }
+    cache.trees.insert(oid, clone_tree(tree))
+    tree
+}
+
+priv fn clone_tree(t: git.object.Tree) -> git.object.Tree {
+    let entries: Vec<git.object.TreeEntry> = Vec.with_capacity(t.entries.len())
+    for e in t.entries {
+        entries.push(git.object.TreeEntry { mode: e.mode, name: e.name.clone(), oid: e.oid })
+    }
+    git.object.Tree { entries }
+}
+
+priv fn cmp_tree_names(a_name: str, a_dir: bool, b_name: str, b_dir: bool) -> Ordering {
+    let na = a_name.len()
+    let nb = b_name.len()
+    let m = std.num.min(na, nb)
+    for i in 0..m {
+        let ca = a_name.byte(i)
+        let cb = b_name.byte(i)
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
+    }
+    if na == nb {
+        if a_dir == b_dir { return .Equal }
+        return if a_dir { .Greater } else { .Less }
+    }
+    if na < nb {
+        let ca: u8 = if a_dir { '/' } else { 0u8 }
+        let cb = b_name.byte(na)
+        if ca < cb { .Less } else if ca > cb { .Greater } else { .Less }
+    } else {
+        let ca = a_name.byte(nb)
+        let cb: u8 = if b_dir { '/' } else { 0u8 }
+        if ca < cb { .Less } else if ca > cb { .Greater } else { .Greater }
+    }
+}
+
+priv fn emit_side_entry_cached(
+    mut store: git.object.Store,
+    mut cache: TreeCache,
+    base: str,
+    name: str,
+    mode: u32,
+    oid: git.Oid,
+    added: bool,
+    depth: u64,
+    mut out: Vec<git.diff.FileDiff>,
+) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let p = if base.is_empty() { name.clone() } else { "${base}/${name}" }
+    if (mode & 0xF000u32) == 0x4000u32 {
+        emit_whole_tree_cached(mut store, mut cache, oid, p, added, depth + 1, mut out)?
+    } else if added {
+        out.push(git.diff.FileDiff {
+            path: p, kind: git.diff.DeltaKind.Added, old_mode: 0u32, new_mode: mode,
+            old_oid: .None, new_oid: .Some(oid),
+        })
+    } else {
+        out.push(git.diff.FileDiff {
+            path: p, kind: git.diff.DeltaKind.Deleted, old_mode: mode, new_mode: 0u32,
+            old_oid: .Some(oid), new_oid: .None,
+        })
+    }
+}
+
+priv fn emit_whole_tree_cached(
+    mut store: git.object.Store,
+    mut cache: TreeCache,
+    tree_oid: git.Oid,
+    base: str,
+    added: bool,
+    depth: u64,
+    mut out: Vec<git.diff.FileDiff>,
+) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if depth > 128 { fail git.Error.BadObject { at: 0 } }
+    let tree = cache.get_or_read(mut store, tree_oid)?
+    for e in tree.entries {
+        emit_side_entry_cached(mut store, mut cache, base, e.name, e.mode, e.oid, added, depth, mut out)?
+    }
+}
+
+priv fn diff_trees_rec_cached(
+    mut store: git.object.Store,
+    mut cache: TreeCache,
+    old_oid: git.Oid,
+    new_oid: git.Oid,
+    base: str,
+    depth: u64,
+    mut out: Vec<git.diff.FileDiff>,
+) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if old_oid == new_oid { return }
+    if depth > 128 { fail git.Error.BadObject { at: 0 } }
+    let a = cache.get_or_read(mut store, old_oid)?
+    let b = cache.get_or_read(mut store, new_oid)?
+    let i: u64 = 0
+    let j: u64 = 0
+    let na = a.entries.len()
+    let nb = b.entries.len()
+    while i < na || j < nb {
+        if i < na && j < nb {
+            let ea = a.entries[i]
+            let eb = b.entries[j]
+            if ea.name == eb.name {
+                let p = if base.is_empty() { ea.name.clone() } else { "${base}/${ea.name}" }
+                if ea.is_dir() && eb.is_dir() {
+                    if ea.oid != eb.oid {
+                        diff_trees_rec_cached(mut store, mut cache, ea.oid, eb.oid, p, depth + 1, mut out)?
+                    }
+                } else if ea.is_dir() && !eb.is_dir() {
+                    emit_whole_tree_cached(mut store, mut cache, ea.oid, p, false, depth + 1, mut out)?
+                    out.push(git.diff.FileDiff {
+                        path: p, kind: git.diff.DeltaKind.Added, old_mode: 0u32, new_mode: eb.mode,
+                        old_oid: .None, new_oid: .Some(eb.oid),
+                    })
+                } else if !ea.is_dir() && eb.is_dir() {
+                    out.push(git.diff.FileDiff {
+                        path: p.clone(), kind: git.diff.DeltaKind.Deleted, old_mode: ea.mode, new_mode: 0u32,
+                        old_oid: .Some(ea.oid), new_oid: .None,
+                    })
+                    emit_whole_tree_cached(mut store, mut cache, eb.oid, p, true, depth + 1, mut out)?
+                } else if ea.oid != eb.oid || ea.mode != eb.mode {
+                    let kind = if (ea.mode & 0xF000u32) != (eb.mode & 0xF000u32) {
+                        git.diff.DeltaKind.TypeChanged
+                    } else {
+                        git.diff.DeltaKind.Modified
+                    }
+                    out.push(git.diff.FileDiff {
+                        path: p, kind, old_mode: ea.mode, new_mode: eb.mode,
+                        old_oid: .Some(ea.oid), new_oid: .Some(eb.oid),
+                    })
+                }
+                i += 1
+                j += 1
+                continue
+            }
+            match cmp_tree_names(ea.name, ea.is_dir(), eb.name, eb.is_dir()) {
+                .Less => {
+                    emit_side_entry_cached(mut store, mut cache, base, ea.name, ea.mode, ea.oid, false, depth, mut out)?
+                    i += 1
+                }
+                .Greater | .Equal => {
+                    emit_side_entry_cached(mut store, mut cache, base, eb.name, eb.mode, eb.oid, true, depth, mut out)?
+                    j += 1
+                }
+            }
+        } else if i < na {
+            let ea = a.entries[i]
+            emit_side_entry_cached(mut store, mut cache, base, ea.name, ea.mode, ea.oid, false, depth, mut out)?
+            i += 1
+        } else {
+            let eb = b.entries[j]
+            emit_side_entry_cached(mut store, mut cache, base, eb.name, eb.mode, eb.oid, true, depth, mut out)?
+            j += 1
+        }
+    }
+}
+
+priv fn diff_trees_cached(
+    mut store: git.object.Store,
+    mut cache: TreeCache,
+    old_tree: Option<git.Oid>,
+    new_tree: Option<git.Oid>,
+) -> Vec<git.diff.FileDiff> needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let out: Vec<git.diff.FileDiff> = []
+    match (old_tree, new_tree) {
+        (.None, .None) => ()
+        (.Some(a), .None) => emit_whole_tree_cached(mut store, mut cache, a, "", false, 0, mut out)?
+        (.None, .Some(b)) => emit_whole_tree_cached(mut store, mut cache, b, "", true, 0, mut out)?
+        (.Some(a), .Some(b)) => diff_trees_rec_cached(mut store, mut cache, a, b, "", 0, mut out)?
+    }
+    out.sort_by { x, y => std.text.cmp(x.path, y.path) }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parallel commit ingestion
+// ---------------------------------------------------------------------------------------------
+
+priv enum WorkerError {
+    Git(git.Error)
+    Io(std.sys.IoError)
+}
+
+@derive(Copy)
+priv enum WorkOp {
+    Add
+    Modify
+    ModifySameOid
+    Rename
+}
+
+priv struct BlobWorkItem {
+    priv commit_ix: u64
+    priv change_ix: u64
+    priv file_id: u32
+    priv op: WorkOp
+    priv old_oid: git.Oid
+    priv new_oid: git.Oid
+    priv need_cache_after: bool
+}
+
+@derive(Copy)
+priv struct BlobWorkResult {
+    priv commit_ix: u64
+    priv change_ix: u64
+    priv lines: u64
+    priv bytes: u64
+    priv lines_added: u64
+    priv lines_deleted: u64
+}
+
+/// Returns true for the empty Git blob OID (SHA-1 `e69de29b...` or SHA-256 `473a0f4c...`).
+priv fn is_empty_blob_oid(oid: git.Oid) -> bool {
+    let hex = oid.to_hex()
+    hex == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        || hex == "473a0f4c3be8a93681a267e3b1e9a7dcda1185436fe141f7749120a303721813"
+}
+
+priv fn load_parallel_entries(
+    repo_path: str,
+    repo_root: str,
+    entries: Vec<git.rev.Entry>,
+    tree_oids: Vec<git.Oid>,
+    stride: u64,
+    workers: u64,
+) -> Timeline needs { std.sys.Fs, std.tasks.Tasks } fails { git.Error, std.sys.IoError } {
+    let n = entries.len()
+
+    // Phase 1: Parallel tree diffing across `workers` threads, each with its own Store + TreeCache.
+    let diff_chunks: Vec<Result<Vec<Vec<git.diff.FileDiff>>, WorkerError>> = scope {
+        let tasks: Vec<std.tasks.Task<Result<Vec<Vec<git.diff.FileDiff>>, WorkerError>, std.tasks.NoError>> = Vec.new_linear()
+        for wid in 0..workers {
+            let start = wid * n / workers
+            let end = (wid + 1) * n / workers
+            tasks.push_linear(fork {
+                let res: Result<Vec<Vec<git.diff.FileDiff>>, WorkerError> = try {
+                    let r = git.open(repo_path)?
+                    let st = git.object.Store.open(r)?
+                    let tc = TreeCache.new()
+                    let chunk: Vec<Vec<git.diff.FileDiff>> = Vec.with_capacity(end - start)
+                    for k in start..end {
+                        let prev: Option<git.Oid> = if k == 0 { .None } else { .Some(tree_oids[k - 1]) }
+                        let diffs = diff_trees_cached(mut st, mut tc, prev, .Some(tree_oids[k]))?
+                        chunk.push(move diffs)
+                    }
+                    .Ok(move chunk)
+                } catch {
+                    std.sys.IoError { path, kind } => .Err(WorkerError.Io(std.sys.IoError { path, kind })),
+                    e => .Err(WorkerError.Git(e)),
+                }
+                res
+            })
+        }
+        let out: Vec<Result<Vec<Vec<git.diff.FileDiff>>, WorkerError>> = Vec.with_capacity(workers)
+        tasks.drain_with { move t => out.push(t.join_ok()) }
+        out
+    }
+
+    let all_diffs: Vec<Vec<git.diff.FileDiff>> = Vec.with_capacity(n)
+    for chunk_res in move diff_chunks {
+        match move chunk_res {
+            .Ok(chunk) => {
+                for d in move chunk {
+                    all_diffs.push(move d)
+                }
+            }
+            .Err(.Git(e)) => fail e,
+            .Err(.Io(e)) => fail e,
+        }
+    }
+
+    // Phase 2: Pre-intern paths, authors, and blobs in exact chronological order, pair exact
+    // renames, and shard blob work by `file_id % workers` so every file's version chain stays
+    // on one worker with ~100% live-blob cache hit rate and zero duplicate reads.
+    let b = Builder {
+        files: [],
+        file_ids: Map.new(),
+        authors: [],
+        author_ids: Map.new(),
+        blobs: [],
+        blob_ids: Map.new(),
+        peaks: [],
+        live: [],
+        live_blobs: [],
+        live_blob_bytes: 0,
+        facts: Map.new(),
+    }
+
+    let commit_authors: Vec<u32> = Vec.with_capacity(n)
+    let all_changes: Vec<Vec<FileChange>> = Vec.with_capacity(n)
+    let worker_queues: Vec<Vec<BlobWorkItem>> = Vec.with_capacity(workers)
+    for _ in 0..workers {
+        worker_queues.push([])
+    }
+    // Track the last queued work item index per `file_id` so we only cache blobs that have a
+    // subsequent `Modify` on the same `file_id`.
+    let last_item_for_file: Vec<Option<(u64, u64)>> = []
+
+    for k in 0..n {
+        let e = entries[n - 1 - k]
+        let author_id = intern(mut b.authors, mut b.author_ids, e.commit.author.name)
+        commit_authors.push(author_id)
+
+        let diffs = all_diffs[k]
+        let deleted_by_blob: Map<git.Oid, Vec<u64>> = Map.new()
+        let rename_used: Vec<bool> = Vec.filled(diffs.len(), false)
+        for i in 0..diffs.len() {
+            let d = diffs[i]
+            if d.kind == git.diff.DeltaKind.Deleted && !is_gitlink(d.old_mode) && d.old_oid is .Some(oid) {
+                let list = deleted_by_blob.get_cloned(oid) ?? []
+                list.push(i)
+                deleted_by_blob.insert(oid, list)
+            }
+        }
+
+        let changes: Vec<FileChange> = Vec.with_capacity(diffs.len())
+        for i in 0..diffs.len() {
+            let d = diffs[i]
+            if d.kind == git.diff.DeltaKind.Deleted { continue }
+            let .Some(new_oid) = d.new_oid else { continue }
+            if is_gitlink(d.new_mode) {
+                if !is_gitlink(d.old_mode) && d.old_oid is .Some(_) {
+                    let fid = intern_file(mut b, d.path)
+                    while last_item_for_file.len() <= fid.to_u64() { last_item_for_file.push(.None) }
+                    last_item_for_file[fid.to_u64()] = .None
+                    changes.push(FileChange {
+                        kind: ChangeKind.Delete, file_id: fid, old_file_id: fid,
+                        lines: 0, bytes: 0, lines_added: 0, lines_deleted: 0, blob_id: NO_BLOB,
+                    })
+                }
+                continue
+            }
+            let blob_id = intern_blob(mut b, new_oid)
+            let was_file = d.old_oid is .Some(_) && !is_gitlink(d.old_mode)
+            if was_file {
+                let .Some(old_oid) = d.old_oid else { continue }
+                let fid = intern_file(mut b, d.path)
+                while last_item_for_file.len() <= fid.to_u64() { last_item_for_file.push(.None) }
+                let cix = changes.len()
+                changes.push(FileChange {
+                    kind: ChangeKind.Modify, file_id: fid, old_file_id: fid,
+                    lines: 0, bytes: 0, lines_added: 0, lines_deleted: 0, blob_id,
+                })
+                let wid = fid.to_u64() % workers
+                if old_oid != new_oid {
+                    if last_item_for_file[fid.to_u64()] is .Some((prev_w, prev_idx)) {
+                        worker_queues[prev_w][prev_idx].need_cache_after = true
+                    }
+                    let qix = worker_queues[wid].len()
+                    worker_queues[wid].push(BlobWorkItem {
+                        commit_ix: k, change_ix: cix, file_id: fid, op: WorkOp.Modify,
+                        old_oid, new_oid, need_cache_after: false,
+                    })
+                    last_item_for_file[fid.to_u64()] = .Some((wid, qix))
+                } else {
+                    worker_queues[wid].push(BlobWorkItem {
+                        commit_ix: k, change_ix: cix, file_id: fid, op: WorkOp.ModifySameOid,
+                        old_oid, new_oid, need_cache_after: false,
+                    })
+                }
+                continue
+            }
+            // Added (or submodule replaced by file): pair exact non-empty rename if present.
+            let source: Option<u64> = .None
+            if !is_empty_blob_oid(new_oid) && deleted_by_blob.get_cloned(new_oid) is .Some(cands) {
+                for c in cands {
+                    if !rename_used[c] {
+                        source = .Some(c)
+                        break
+                    }
+                }
+            }
+            let fid = intern_file(mut b, d.path)
+            while last_item_for_file.len() <= fid.to_u64() { last_item_for_file.push(.None) }
+            let wid = fid.to_u64() % workers
+            let cix = changes.len()
+            if source is .Some(src) {
+                rename_used[src] = true
+                let old_fid = intern_file(mut b, diffs[src].path)
+                while last_item_for_file.len() <= old_fid.to_u64() { last_item_for_file.push(.None) }
+                last_item_for_file[old_fid.to_u64()] = .None
+                changes.push(FileChange {
+                    kind: ChangeKind.Rename, file_id: fid, old_file_id: old_fid,
+                    lines: 0, bytes: 0, lines_added: 0, lines_deleted: 0, blob_id,
+                })
+                let qix = worker_queues[wid].len()
+                worker_queues[wid].push(BlobWorkItem {
+                    commit_ix: k, change_ix: cix, file_id: fid, op: WorkOp.Rename,
+                    old_oid: new_oid, new_oid, need_cache_after: false,
+                })
+                last_item_for_file[fid.to_u64()] = .Some((wid, qix))
+            } else {
+                changes.push(FileChange {
+                    kind: ChangeKind.Add, file_id: fid, old_file_id: fid,
+                    lines: 0, bytes: 0, lines_added: 0, lines_deleted: 0, blob_id,
+                })
+                let qix = worker_queues[wid].len()
+                worker_queues[wid].push(BlobWorkItem {
+                    commit_ix: k, change_ix: cix, file_id: fid, op: WorkOp.Add,
+                    old_oid: new_oid, new_oid, need_cache_after: false,
+                })
+                last_item_for_file[fid.to_u64()] = .Some((wid, qix))
+            }
+        }
+        for i in 0..diffs.len() {
+            let d = diffs[i]
+            if d.kind != git.diff.DeltaKind.Deleted || rename_used[i] || is_gitlink(d.old_mode) { continue }
+            let fid = intern_file(mut b, d.path)
+            while last_item_for_file.len() <= fid.to_u64() { last_item_for_file.push(.None) }
+            last_item_for_file[fid.to_u64()] = .None
+            changes.push(FileChange {
+                kind: ChangeKind.Delete, file_id: fid, old_file_id: fid,
+                lines: 0, bytes: 0, lines_added: 0, lines_deleted: 0, blob_id: NO_BLOB,
+            })
+        }
+        all_changes.push(move changes)
+    }
+
+    // Phase 3: Parallel file-sharded blob decompression, line counting, and diffing.
+    let per_worker_cache = std.num.max(MAX_LIVE_BLOB_CACHE_BYTES / workers, 2097152)
+    let work_results: Vec<Result<Vec<BlobWorkResult>, WorkerError>> = scope {
+        let tasks: Vec<std.tasks.Task<Result<Vec<BlobWorkResult>, WorkerError>, std.tasks.NoError>> = Vec.new_linear()
+        for wid in 0..workers {
+            let queue = worker_queues[wid].view_of()
+            tasks.push_linear(fork {
+                let res: Result<Vec<BlobWorkResult>, WorkerError> = try {
+                    let out: Vec<BlobWorkResult> = Vec.with_capacity(queue.len())
+                    if !queue.is_empty() {
+                        let r = git.open(repo_path)?
+                        let st = git.object.Store.open(r)?
+                        let live: Map<u32, CachedBlob> = Map.new()
+                        let live_bytes: u64 = 0
+                        let facts: Map<git.Oid, BlobFacts> = Map.new()
+                        for item in queue {
+                            match item.op {
+                                .ModifySameOid | .Rename => {
+                                    let f = worker_facts_only(mut facts, mut st, item.new_oid)?
+                                    if item.need_cache_after {
+                                        if read_blob_bounded(mut st, item.new_oid)? is .Some(data) {
+                                            store_file_blob(mut live, mut live_bytes, per_worker_cache, item.file_id, item.new_oid, move data)
+                                        }
+                                    }
+                                    out.push(BlobWorkResult {
+                                        commit_ix: item.commit_ix, change_ix: item.change_ix,
+                                        lines: f.lines, bytes: f.bytes, lines_added: 0, lines_deleted: 0,
+                                    })
+                                }
+                                .Add => {
+                                    if !item.need_cache_after {
+                                        let f = worker_facts_only(mut facts, mut st, item.new_oid)?
+                                        out.push(BlobWorkResult {
+                                            commit_ix: item.commit_ix, change_ix: item.change_ix,
+                                            lines: f.lines, bytes: f.bytes, lines_added: f.lines, lines_deleted: 0,
+                                        })
+                                    } else {
+                                        let (f, maybe_data) = worker_facts_and_data(mut facts, mut st, item.new_oid)?
+                                        if move maybe_data is .Some(data) {
+                                            store_file_blob(mut live, mut live_bytes, per_worker_cache, item.file_id, item.new_oid, move data)
+                                        }
+                                        out.push(BlobWorkResult {
+                                            commit_ix: item.commit_ix, change_ix: item.change_ix,
+                                            lines: f.lines, bytes: f.bytes, lines_added: f.lines, lines_deleted: 0,
+                                        })
+                                    }
+                                }
+                                .Modify => {
+                                    let (f, maybe_new) = worker_facts_and_data(mut facts, mut st, item.new_oid)?
+                                    let (added, deleted): (u64, u64) = match move maybe_new {
+                                        .Some(new_data) => {
+                                            let prev = live.remove(item.file_id)
+                                            let stats = match move prev {
+                                                .Some(cb) => {
+                                                    if live_bytes >= cb.data.len() { live_bytes -= cb.data.len() } else { live_bytes = 0 }
+                                                    if cb.oid == item.old_oid {
+                                                        line_stats_from_bytes(cb.data.view_of(), new_data.view_of(), f)
+                                                    } else {
+                                                        match read_blob_bounded(mut st, item.old_oid)? {
+                                                            .Some(old_data) => line_stats_from_bytes(old_data.view_of(), new_data.view_of(), f),
+                                                            .None => (0, 0),
+                                                        }
+                                                    }
+                                                }
+                                                .None => match read_blob_bounded(mut st, item.old_oid)? {
+                                                    .Some(old_data) => line_stats_from_bytes(old_data.view_of(), new_data.view_of(), f),
+                                                    .None => (0, 0),
+                                                },
+                                            }
+                                            if item.need_cache_after {
+                                                store_file_blob(mut live, mut live_bytes, per_worker_cache, item.file_id, item.new_oid, move new_data)
+                                            }
+                                            stats
+                                        }
+                                        .None => {
+                                            if live.remove(item.file_id) is .Some(cb) {
+                                                if live_bytes >= cb.data.len() { live_bytes -= cb.data.len() } else { live_bytes = 0 }
+                                            }
+                                            (0, 0)
+                                        }
+                                    }
+                                    out.push(BlobWorkResult {
+                                        commit_ix: item.commit_ix, change_ix: item.change_ix,
+                                        lines: f.lines, bytes: f.bytes, lines_added: added, lines_deleted: deleted,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    .Ok(move out)
+                } catch {
+                    std.sys.IoError { path, kind } => .Err(WorkerError.Io(std.sys.IoError { path, kind })),
+                    e => .Err(WorkerError.Git(e)),
+                }
+                res
+            })
+        }
+        let out: Vec<Result<Vec<BlobWorkResult>, WorkerError>> = Vec.with_capacity(workers)
+        tasks.drain_with { move t => out.push(t.join_ok()) }
+        out
+    }
+
+    for res in move work_results {
+        match move res {
+            .Ok(items) => {
+                for r in items {
+                    let c = all_changes[r.commit_ix][r.change_ix]
+                    all_changes[r.commit_ix][r.change_ix] = FileChange {
+                        kind: c.kind,
+                        file_id: c.file_id,
+                        old_file_id: c.old_file_id,
+                        lines: r.lines,
+                        bytes: r.bytes,
+                        lines_added: r.lines_added,
+                        lines_deleted: r.lines_deleted,
+                        blob_id: c.blob_id,
+                    }
+                }
+            }
+            .Err(.Git(e)) => fail e,
+            .Err(.Io(e)) => fail e,
+        }
+    }
+
+    // Phase 4: Final sequential stitch (resolve Delete line counts, peaks, keyframes, deltas).
+    let commits: Vec<CommitMeta> = Vec.with_capacity(n)
+    let keyframes: Vec<Keyframe> = []
+    let deltas: Vec<CommitDelta> = Vec.with_capacity(n)
+    for ix in 0..n {
+        let e = entries[n - 1 - ix]
+        let author_id = commit_authors[ix]
+        let changes = std.mem.replace(mut all_changes[ix], [])
+        for j in 0..changes.len() {
+            if changes[j].kind == ChangeKind.Delete {
+                let fid = changes[j].file_id.to_u64()
+                let old_lines = match b.live[fid] {
+                    .Some(le) => le.lines,
+                    .None => 0,
+                }
+                changes[j].lines_deleted = old_lines
+            }
+        }
+        apply_changes(mut b.live, changes, ix, author_id)
+        let added: u64 = 0
+        let deleted: u64 = 0
+        for c in changes {
+            added += c.lines_added
+            deleted += c.lines_deleted
+            if c.kind != ChangeKind.Delete {
+                let p = b.peaks[c.file_id.to_u64()]
+                b.peaks[c.file_id.to_u64()] = FilePeak {
+                    lines: std.num.max(p.lines, c.lines),
+                    bytes: std.num.max(p.bytes, c.bytes),
+                }
+            }
+        }
+        commits.push(CommitMeta {
+            sha: e.oid.to_hex(),
+            short_sha: e.oid.short_hex(7),
+            timestamp: e.commit.author.timestamp,
+            author_id,
+            summary: e.commit.summary.clone(),
+            message: e.commit.message.clone(),
+            files_touched: changes.len(),
+            lines_added: added,
+            lines_deleted: deleted,
+        })
+        if ix % stride == 0 {
+            keyframes.push(Keyframe { commit_ix: ix, entries: compact(b.live) })
+        }
+        deltas.push(CommitDelta { commit_ix: ix, author_id, changes })
+    }
+
+    Timeline {
+        repo_root: repo_root.clone(),
+        commits,
+        files: b.files,
+        authors: b.authors,
+        blobs: b.blobs,
+        peaks: b.peaks,
+        keyframes,
+        deltas,
+        stride,
+    }
+}
+
+priv fn store_file_blob(
+    mut live: Map<u32, CachedBlob>, mut live_bytes: u64, cap: u64, fid: u32, oid: git.Oid, move data: Vec<u8>,
+) {
+    if live.remove(fid) is .Some(old) {
+        if live_bytes >= old.data.len() { live_bytes -= old.data.len() } else { live_bytes = 0 }
+    }
+    let sz = data.len()
+    if live_bytes + sz <= cap {
+        live_bytes += sz
+        live.insert(fid, CachedBlob { oid, data })
+    }
+}
+
+priv fn worker_facts_only(
+    mut facts: Map<git.Oid, BlobFacts>, mut store: git.object.Store, oid: git.Oid,
+) -> BlobFacts needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if facts.get_cloned(oid) is .Some(f) { return f }
+    let f = match read_blob_bounded(mut store, oid)? {
+        .Some(data) => BlobFacts { lines: count_lines(data.view_of()), bytes: data.len() },
+        .None => {
+            let bytes = try {
+                store.read_header(oid)?.size
+            } catch {
+                git.Error.ObjectTooLarge { size } => size,
+                _ => ?,
+            }
+            BlobFacts { lines: 0, bytes }
+        }
+    }
+    facts.insert(oid, f)
+    f
+}
+
+priv fn worker_facts_and_data(
+    mut facts: Map<git.Oid, BlobFacts>, mut store: git.object.Store, oid: git.Oid,
+) -> (BlobFacts, Option<Vec<u8>>) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    match read_blob_bounded(mut store, oid)? {
+        .Some(data) => {
+            let f = if facts.get_cloned(oid) is .Some(cached) {
+                cached
+            } else {
+                let computed = BlobFacts { lines: count_lines(data.view_of()), bytes: data.len() }
+                facts.insert(oid, computed)
+                computed
+            }
+            (f, .Some(data))
+        }
+        .None => {
+            let f = if facts.get_cloned(oid) is .Some(cached) {
+                cached
+            } else {
+                let bytes = try {
+                    store.read_header(oid)?.size
+                } catch {
+                    git.Error.ObjectTooLarge { size } => size,
+                    _ => ?,
+                }
+                let computed = BlobFacts { lines: 0, bytes }
+                facts.insert(oid, computed)
+                computed
+            }
+            (f, .None)
+        }
+    }
 }
