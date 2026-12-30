@@ -960,7 +960,9 @@ priv fn draw_viewport(m: Model, mut v: ui.View<Msg>, vw: f32, vh: f32) {
             v.tris(m.scene.tris)
         } else {
             // Resized since the last pointer event, or camera is mid-spring fly-to.
-            let buf = strata.render.SceneBuffers.new()
+            let buf = strata.render.SceneBuffers.with_order_from(
+                m.scene, m.state.len(), m.layout.district_count(),
+            )
             let params = m.scene_params_with_cam(draw_cam, vw, vh)
             let _ = render_with_lens_cache(
                 mut buf, m.layout, m.state, m.timeline.files, m.author_stats, m.clusters, params,

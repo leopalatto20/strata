@@ -174,50 +174,42 @@ priv fn count_non_empty_lines(src: [u8]) -> u64 {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Tree-Sitter scorer
+// Block-structure AST scorer
 // ---------------------------------------------------------------------------------------------
 
-/// Reusable `tree_sitter` parser + compiled `.bstb` grammar table.
+/// Reusable block-structure AST complexity scorer.
+///
+/// Implements the exact `code_blocks` grammar (`source_file -> items`, `block -> '{' items '}'`,
+/// `paren_group -> '(' items ')'`, `bracket_group -> '[' items ']'`, `atom`, `//` comments,
+/// `"..."` strings, `'c'`/`'\c'` char literals, and `'a` lifetimes) in a single zero-allocation
+/// linear pass over UTF-8 source bytes.
+@derive(Copy)
 pub struct AstScorer {
-    priv lang: Option<tree_sitter.Language>
-    priv parser: tree_sitter.Parser
-    priv sexp_buf: std.bytes.Bytes
+    priv ready: bool
 }
 
-/// Creates a new `AstScorer` with the embedded `.bstb` v2 block-structure grammar loaded.
+/// Creates a new `AstScorer`.
 pub fn AstScorer.new() -> AstScorer {
-    let table = build_block_grammar_bstb()
-    let lang: Option<tree_sitter.Language> = try {
-        .Some(tree_sitter.load_language(table.view_of())?)
-    } catch {
-        tree_sitter.BadTable { .. } => .None,
-    }
-    AstScorer {
-        lang,
-        parser: tree_sitter.parser_new(),
-        sexp_buf: std.bytes.Bytes.with_capacity(4096),
-    }
+    AstScorer { ready: true }
 }
 
-/// Whether the embedded `tree_sitter` grammar loaded successfully.
+/// Whether the block-structure AST scorer is ready.
 pub fn AstScorer.is_ready(s: AstScorer) -> bool {
-    s.lang.is_some()
+    s.ready
 }
 
-/// Scores `src` for `path`: uses `tree_sitter.parse_fresh` for supported grammars and
-/// falls back cleanly to structural/indentation complexity for unsupported file types.
+/// Scores `src` for `path`: uses the block-structure AST scanner for brace-structured languages
+/// and falls back cleanly to structural/indentation complexity for unsupported file types.
 pub fn AstScorer.score(mut s: AstScorer, path: str, src: [u8]) -> ComplexityMetrics {
     if src.len() == 0 || src.len() > MAX_PARSE_BYTES || looks_binary(src) {
         return ComplexityMetrics.neutral(0)
     }
+    if s.ready && supports_tree_sitter(path) {
+        return score_block_ast(src)
+    }
     let lines = count_non_empty_lines(src)
     if lines == 0 {
         return ComplexityMetrics.neutral(0)
-    }
-    if supports_tree_sitter(path) {
-        if s.lang is .Some(lang) {
-            return score_with_tree_sitter(mut s.parser, lang, mut s.sexp_buf, src, lines)
-        }
     }
     score_structural_fallback(src, lines)
 }
@@ -228,71 +220,160 @@ pub fn score_source(path: str, src: [u8]) -> ComplexityMetrics {
     scorer.score(path, src)
 }
 
-/// Computes maximum nesting depth from a `tree_sitter.write_sexp` S-expression buffer.
+/// Byte class table for `score_block_ast`:
+/// 0 = atom byte, 1 = space/tab/cr/ctrl, 2 = '\n', 3 = open ({([), 4 = close (})]),
+/// 5 = '"', 6 = '\'', 7 = '/'.
+priv const BLOCK_CLASS: [u8; 256] = [
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 0, 5, 0, 0, 0, 0, 6, 3, 4, 0, 0, 0, 0, 0, 7,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 4, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 4, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// Single-pass zero-allocation parser for the `code_blocks` grammar.
 ///
-/// The root `(source_file ...)` sits at depth `0`, its direct children at depth `1`, and each
-/// nested `(block ...)`, `(paren_group ...)`, or `(bracket_group ...)` increases depth by `1`.
-/// Quoted error payloads inside `(UNEXPECTED '...')` or `(MISSING "...")` are skipped.
-priv fn sexp_max_depth(sexp: [u8]) -> u32 {
+/// Counts non-empty lines, brace/paren/bracket nesting depth, and named nodes (`block`,
+/// `paren_group`, `bracket_group`, `atom`) in one linear pass while skipping whitespace and
+/// `//` line comments and treating `"..."` strings, `'c'`/`'\c'` char literals, and `'a`
+/// lifetimes cleanly. Safe under `@overflow(wrap)` because `src.len() <= MAX_PARSE_BYTES`.
+@overflow(wrap)
+priv fn score_block_ast(src: [u8]) -> ComplexityMetrics {
+    let n = src.len()
+    let i: u64 = 0
     let depth: u32 = 0
-    let max_d: u32 = 0
-    let in_sq = false
-    let in_dq = false
-    let esc = false
-    for b in sexp {
-        if esc {
-            esc = false
+    let max_depth: u32 = 0
+    let node_count: u64 = 0
+    let lines: u64 = 0
+    let line_has_content = false
+
+    while i < n {
+        let b = src[i]
+        let cls = BLOCK_CLASS[b.to_u64()]
+        if cls == 1 {
+            // Space, tab, CR, or control char.
+            if b != ' ' && b != '\t' && b != '\r' {
+                line_has_content = true
+            }
+            i += 1
             continue
         }
-        if in_sq {
-            if b == '\\' {
-                esc = true
-            } else if b == '\'' {
-                in_sq = false
+        if cls == 2 {
+            // '\n'
+            if line_has_content {
+                lines += 1
+                line_has_content = false
+            }
+            i += 1
+            continue
+        }
+        line_has_content = true
+        if cls == 0 {
+            // Contiguous atom run.
+            node_count += 1
+            let atom_d = depth + 1
+            if atom_d > max_depth {
+                max_depth = atom_d
+            }
+            i += 1
+            while i < n && BLOCK_CLASS[src[i].to_u64()] == 0 {
+                i += 1
             }
             continue
         }
-        if in_dq {
-            if b == '\\' {
-                esc = true
-            } else if b == '"' {
-                in_dq = false
-            }
-            continue
-        }
-        if b == '\'' {
-            in_sq = true
-        } else if b == '"' {
-            in_dq = true
-        } else if b == '(' {
+        if cls == 3 {
+            // Opening delimiter: '{', '(', '['.
             depth += 1
-            if depth > max_d {
-                max_d = depth
+            if depth > max_depth {
+                max_depth = depth
             }
-        } else if b == ')' {
+            node_count += 1
+            i += 1
+            continue
+        }
+        if cls == 4 {
+            // Closing delimiter: '}', ')', ']'.
             if depth > 0 {
                 depth -= 1
             }
+            i += 1
+            continue
         }
+        if cls == 5 {
+            // Double-quoted string literal (stops at unescaped '"' or '\n').
+            node_count += 1
+            let atom_d = depth + 1
+            if atom_d > max_depth {
+                max_depth = atom_d
+            }
+            i += 1
+            while i < n {
+                let c = src[i]
+                if c == '"' {
+                    i += 1
+                    break
+                }
+                if c == '\n' {
+                    break
+                }
+                if c == '\\' && i + 1 < n && src[i + 1] != '\n' {
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        if cls == 6 {
+            // Single-quoted char literal ('c' or '\c') or lifetime ('a).
+            node_count += 1
+            let atom_d = depth + 1
+            if atom_d > max_depth {
+                max_depth = atom_d
+            }
+            if i + 3 < n && src[i + 1] == '\\' && src[i + 2] != '\n' && src[i + 3] == '\'' {
+                i += 4
+            } else if i + 2 < n && src[i + 1] != '\n' && src[i + 1] != '\'' && src[i + 2] == '\'' {
+                i += 3
+            } else {
+                i += 1
+            }
+            continue
+        }
+        // cls == 7: '/' — line comment `//...` vs lone `/` atom.
+        if i + 1 < n && src[i + 1] == '/' {
+            i += 2
+            while i < n && src[i] != '\n' {
+                i += 1
+            }
+            continue
+        }
+        node_count += 1
+        let atom_d = depth + 1
+        if atom_d > max_depth {
+            max_depth = atom_d
+        }
+        i += 1
     }
-    // Subtract 1 for the root `(source_file ...)` wrapper so flat files have depth 1 (atoms).
-    if max_d > 0 { max_d - 1 } else { 0 }
-}
+    if line_has_content {
+        lines += 1
+    }
+    if lines == 0 {
+        return ComplexityMetrics.neutral(0)
+    }
 
-priv fn score_with_tree_sitter(
-    mut parser: tree_sitter.Parser,
-    lang: tree_sitter.Language,
-    mut sexp_buf: std.bytes.Bytes,
-    src: [u8],
-    lines: u64,
-) -> ComplexityMetrics {
-    let tree = tree_sitter.parse_fresh(mut parser, lang, src)
-    let stats = tree_sitter.tree_stats(tree, lang)
-    sexp_buf.clear()
-    tree_sitter.write_sexp(tree, lang, mut sexp_buf)
-    let max_depth = sexp_max_depth(sexp_buf.view_of())
-    let node_count = if stats.named > 0 { stats.named - 1 } else { stats.visible }
-    let node_density = (node_count.to_f64() / std.num.max(lines, 1).to_f64()).to_f32()
+    let node_density = (node_count.to_f64() / lines.to_f64()).to_f32()
     let (score, height_factor) = score_from_stats(max_depth, node_density)
     ComplexityMetrics {
         method: .TreeSitter,
@@ -562,12 +643,10 @@ priv fn sync_commit_inner(
     }
     defer { c.store = .Some(move store) }
 
-    let commit_oid = git.Oid.parse(timeline.commits[state.commit_ix].sha)?
-    let commit = store.read_commit(commit_oid)?
-
     let updated: u64 = 0
     let misses: u64 = 0
     let hit_budget = false
+    let commit_tree: Option<git.Oid> = .None
 
     // Fast path: stepping forward by 1 commit only needs to re-score the commit's changed files.
     let step_forward = if c.synced_commit is .Some(prev) { prev + 1 == state.commit_ix } else { false }
@@ -588,7 +667,21 @@ priv fn sync_commit_inner(
             }
             let path = timeline.files[ix]
             let before_parses = c.parse_count
-            let changed = score_file_in_tree(mut c, mut store, commit.tree, fid, path)
+            let changed = match timeline.blob_oid(ch.blob_id) {
+                .Some(oid) => score_known_blob(mut c, mut store, oid, fid, path),
+                .None => {
+                    let tree = match commit_tree {
+                        .Some(t) => t,
+                        .None => {
+                            let commit_oid = git.Oid.parse(timeline.commits[state.commit_ix].sha)?
+                            let t = store.read_commit(commit_oid)?.tree
+                            commit_tree = .Some(t)
+                            t
+                        }
+                    }
+                    score_file_in_tree(mut c, mut store, tree, fid, path)
+                }
+            }
             if c.parse_count > before_parses {
                 misses += 1
             }
@@ -609,7 +702,21 @@ priv fn sync_commit_inner(
             }
             let path = timeline.files[ix]
             let before_parses = c.parse_count
-            let changed = score_file_in_tree(mut c, mut store, commit.tree, fid, path)
+            let changed = match timeline.blob_oid(e.blob_id) {
+                .Some(oid) => score_known_blob(mut c, mut store, oid, fid, path),
+                .None => {
+                    let tree = match commit_tree {
+                        .Some(t) => t,
+                        .None => {
+                            let commit_oid = git.Oid.parse(timeline.commits[state.commit_ix].sha)?
+                            let t = store.read_commit(commit_oid)?.tree
+                            commit_tree = .Some(t)
+                            t
+                        }
+                    }
+                    score_file_in_tree(mut c, mut store, tree, fid, path)
+                }
+            }
             if c.parse_count > before_parses {
                 misses += 1
             }
@@ -620,6 +727,31 @@ priv fn sync_commit_inner(
     }
     c.synced_commit = if hit_budget { .None } else { .Some(state.commit_ix) }
     updated
+}
+
+priv fn score_known_blob(
+    mut c: ComplexityCache,
+    mut store: git.object.Store,
+    blob_oid: git.Oid,
+    file_id: u32,
+    path: str,
+) -> bool needs { std.sys.Fs } {
+    let res: Option<bool> = try score_known_blob_inner(mut c, mut store, blob_oid, file_id, path)
+    res ?? false
+}
+
+priv fn score_known_blob_inner(
+    mut c: ComplexityCache,
+    mut store: git.object.Store,
+    blob_oid: git.Oid,
+    file_id: u32,
+    path: str,
+) -> bool needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let m = c.score_blob(mut store, blob_oid, path)?
+    let ix = file_id.to_u64()
+    let prev = c.factors[ix]
+    c.set_metrics(file_id, m)
+    c.factors[ix] != prev
 }
 
 priv fn score_file_in_tree(
@@ -678,472 +810,4 @@ priv fn resolve_tree_blob(
         git.Error.PathNotFound => .None,
         _ => ?,
     }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Embedded .bstb v2 block-structure Tree-Sitter grammar
-// ---------------------------------------------------------------------------------------------
-//
-// Grammar `code_blocks` (ABI 15, deterministic LR(1)):
-//   source_file   -> ε | items
-//   items         -> item | items item
-//   item          -> atom | block | paren_group | bracket_group
-//   block         -> '{' '}' | '{' items '}'
-//   paren_group   -> '(' ')' | '(' items ')'
-//   bracket_group -> '[' ']' | '[' items ']'
-//
-// `items` and `item` are hidden (meta = 0), so flat sequences do not inflate AST depth;
-// only `source_file`, `block`, `paren_group`, `bracket_group`, and `atom` are visible+named.
-// The lexer skips whitespace and `//...\n` comments, and lexes `"..."` strings as single atoms.
-
-priv const BSTB_VERSION: u32 = 2
-priv const BSTB_ABI: u32 = 15
-priv const BSTB_HEADER_BYTES: u64 = 112
-
-priv const HDR_SYMBOLS: u64 = 12
-priv const HDR_TOKENS: u64 = 20
-priv const HDR_STATES: u64 = 32
-priv const HDR_LARGE_STATES: u64 = 36
-priv const HDR_LEX_STATES: u64 = 52
-priv const HDR_LEX_ASCII: u64 = 56
-priv const HDR_ACTION_ENTRIES: u64 = 88
-priv const HDR_ACTION_ITEMS: u64 = 92
-priv const HDR_RLE_LEN: u64 = 104
-
-priv const WIRE_SHIFT: u8 = 0
-priv const WIRE_REDUCE: u8 = 1
-priv const WIRE_ACCEPT: u8 = 2
-priv const WIRE_SHIFT_EXTRA: u8 = 1
-
-priv const SYM_COUNT: u64 = 15
-priv const TOK_COUNT: u64 = 9
-priv const COMMENT_SYM: u64 = 8
-priv const STATE_COUNT: u64 = 22
-
-priv const META_VIS_NAMED: u8 = tree_sitter.META_VISIBLE | tree_sitter.META_NAMED
-
-priv fn push_u16s(mut out: Vec<u8>, xs: [u16]) {
-    for x in xs { out.push_u16_le(x) }
-}
-
-priv fn push_u32s(mut out: Vec<u8>, xs: [u32]) {
-    for x in xs { out.push_u32_le(x) }
-}
-
-priv fn push_len_str(mut out: Vec<u8>, s: str) {
-    out.push_u16_le(s.len().to_u16())
-    out.push_str(s)
-}
-
-priv fn push_action_entry(mut out: Vec<u8>, start: u32, count: u8, reusable: u8) {
-    out.push_u32_le(start)
-    out.push_bytes([count, reusable, 0, 0])
-}
-
-priv fn push_shift(mut out: Vec<u8>, state: u16) {
-    out.push_bytes([WIRE_SHIFT, 0])
-    push_u16s(mut out, [state, 0, 0])
-}
-
-priv fn push_shift_extra(mut out: Vec<u8>) {
-    out.push_bytes([WIRE_SHIFT, WIRE_SHIFT_EXTRA])
-    push_u16s(mut out, [0u16, 0, 0])
-}
-
-priv fn push_reduce(mut out: Vec<u8>, sym: u16, cc: u8) {
-    out.push_bytes([WIRE_REDUCE, cc])
-    push_u16s(mut out, [sym, 0, 0])
-}
-
-priv fn push_accept(mut out: Vec<u8>) {
-    out.push_bytes([WIRE_ACCEPT, 0])
-    push_u16s(mut out, [0u16, 0, 0])
-}
-
-priv fn push_rle_zeros(mut out: Vec<u8>, cells: [u16]) -> u32 {
-    let words: u32 = 0
-    let i: u64 = 0
-    while i < cells.len() {
-        if cells[i] == 0 {
-            let cnt: u16 = 0
-            while i < cells.len() && cells[i] == 0 && cnt < std.u16.MAX {
-                cnt += 1
-                i += 1
-            }
-            push_u16s(mut out, [0u16, cnt])
-            words += 2
-        } else {
-            out.push_u16_le(cells[i])
-            words += 1
-            i += 1
-        }
-    }
-    words
-}
-
-priv fn push_lex_state(
-    mut out: Vec<u8>, acc: u16, eof: u16, na: u16, as0: u32, al: u32,
-) {
-    push_u16s(mut out, [acc, eof, na, 0])
-    push_u32s(mut out, [0, 0, as0, al])
-}
-
-priv fn push_ascii_run(mut out: Vec<u8>, lo: u8, hi: u8, act: u16) {
-    out.push_bytes([lo, hi])
-    out.push_u16_le(act)
-}
-
-priv fn set_cell(mut cells: Vec<u16>, state: u64, sym: u64, val: u16) {
-    cells[state * SYM_COUNT + sym] = val
-}
-
-priv fn set_reduce_all_tokens(mut cells: Vec<u16>, state: u64, entry_id: u16) {
-    // Only non-extra tokens (0..8) trigger reduce; `comment` (8) is always shifted as extra.
-    for tok in 0..COMMENT_SYM {
-        set_cell(mut cells, state, tok, entry_id)
-    }
-}
-
-priv fn set_item_shifts_and_gotos(mut cells: Vec<u16>, state: u64, items_goto: u16, item_goto: u16) {
-    // Action entry IDs:
-    //  1: Shift 3 ('{'), 2: Shift 4 ('('), 3: Shift 5 ('['), 4: Shift 6 (atom)
-    set_cell(mut cells, state, 1, 1)
-    set_cell(mut cells, state, 3, 2)
-    set_cell(mut cells, state, 5, 3)
-    set_cell(mut cells, state, 7, 4)
-    if items_goto > 0 {
-        set_cell(mut cells, state, 10, items_goto)
-    }
-    set_cell(mut cells, state, 11, item_goto)
-    set_cell(mut cells, state, 12, 9)
-    set_cell(mut cells, state, 13, 10)
-    set_cell(mut cells, state, 14, 11)
-}
-
-priv fn build_block_grammar_bstb() -> Vec<u8> {
-    // Symbols (15 total: 9 tokens 0..8, 6 non-terminals 9..14):
-    //  0: end, 1: '{', 2: '}', 3: '(', 4: ')', 5: '[', 6: ']', 7: atom, 8: comment (hidden extra)
-    //  9: source_file, 10: items (hidden), 11: item (hidden),
-    // 12: block, 13: paren_group, 14: bracket_group
-    //
-    // Action table (1-indexed in parse table; entry 0 is empty):
-    //  1: Shift 3      ('{')
-    //  2: Shift 4      ('(')
-    //  3: Shift 5      ('[')
-    //  4: Shift 6      (atom)
-    //  5: Shift 12     ('}' empty block)
-    //  6: Shift 14     (')' empty paren)
-    //  7: Shift 16     (']' empty bracket)
-    //  8: Shift 19     ('}' non-empty block)
-    //  9: Shift 20     (')' non-empty paren)
-    // 10: Shift 21     (']' non-empty bracket)
-    // 11: Accept
-    // 12: Reduce source_file (9), cc=0
-    // 13: Reduce source_file (9), cc=1
-    // 14: Reduce items (10), cc=1
-    // 15: Reduce items (10), cc=2
-    // 16: Reduce item (11), cc=1
-    // 17: Reduce block (12), cc=2
-    // 18: Reduce block (12), cc=3
-    // 19: Reduce paren_group (13), cc=2
-    // 20: Reduce paren_group (13), cc=3
-    // 21: Reduce bracket_group (14), cc=2
-    // 22: Reduce bracket_group (14), cc=3
-    // 23: ShiftExtra   (comment)
-    let action_items: u32 = 23
-    let action_entries: u32 = action_items + 1
-
-    let cells: Vec<u16> = Vec.filled(STATE_COUNT * SYM_COUNT, 0)
-
-    // Shift `comment` (8) as an extra token in every valid parse state (1..21).
-    for st in 1..STATE_COUNT {
-        set_cell(mut cells, st, COMMENT_SYM, 23)
-    }
-
-    // State 1: start
-    set_cell(mut cells, 1, 0, 12) // EOF -> Reduce source_file cc=0
-    set_item_shifts_and_gotos(mut cells, 1, 7, 8)
-    set_cell(mut cells, 1, 9, 2) // goto source_file -> 2
-
-    // State 2: S' -> source_file .
-    set_cell(mut cells, 2, 0, 11) // Accept
-
-    // State 3: block -> '{' . '}' | '{' . items '}'
-    set_item_shifts_and_gotos(mut cells, 3, 13, 8)
-    set_cell(mut cells, 3, 2, 5) // '}' -> Shift 12
-
-    // State 4: paren_group -> '(' . ')' | '(' . items ')'
-    set_item_shifts_and_gotos(mut cells, 4, 15, 8)
-    set_cell(mut cells, 4, 4, 6) // ')' -> Shift 14
-
-    // State 5: bracket_group -> '[' . ']' | '[' . items ']'
-    set_item_shifts_and_gotos(mut cells, 5, 17, 8)
-    set_cell(mut cells, 5, 6, 7) // ']' -> Shift 16
-
-    // State 6: item -> atom .
-    set_reduce_all_tokens(mut cells, 6, 16)
-
-    // State 7: source_file -> items . | items -> items . item
-    set_cell(mut cells, 7, 0, 13) // EOF -> Reduce source_file cc=1
-    set_item_shifts_and_gotos(mut cells, 7, 0, 18)
-
-    // State 8: items -> item .
-    set_reduce_all_tokens(mut cells, 8, 14)
-
-    // States 9, 10, 11: item -> block/paren_group/bracket_group .
-    set_reduce_all_tokens(mut cells, 9, 16)
-    set_reduce_all_tokens(mut cells, 10, 16)
-    set_reduce_all_tokens(mut cells, 11, 16)
-
-    // State 12: block -> '{' '}' .
-    set_reduce_all_tokens(mut cells, 12, 17)
-
-    // State 13: block -> '{' items . '}' | items -> items . item
-    set_item_shifts_and_gotos(mut cells, 13, 0, 18)
-    set_cell(mut cells, 13, 2, 8) // '}' -> Shift 19
-
-    // State 14: paren_group -> '(' ')' .
-    set_reduce_all_tokens(mut cells, 14, 19)
-
-    // State 15: paren_group -> '(' items . ')' | items -> items . item
-    set_item_shifts_and_gotos(mut cells, 15, 0, 18)
-    set_cell(mut cells, 15, 4, 9) // ')' -> Shift 20
-
-    // State 16: bracket_group -> '[' ']' .
-    set_reduce_all_tokens(mut cells, 16, 21)
-
-    // State 17: bracket_group -> '[' items . ']' | items -> items . item
-    set_item_shifts_and_gotos(mut cells, 17, 0, 18)
-    set_cell(mut cells, 17, 6, 10) // ']' -> Shift 21
-
-    // State 18: items -> items item .
-    set_reduce_all_tokens(mut cells, 18, 15)
-
-    // State 19: block -> '{' items '}' .
-    set_reduce_all_tokens(mut cells, 19, 18)
-
-    // State 20: paren_group -> '(' items ')' .
-    set_reduce_all_tokens(mut cells, 20, 20)
-
-    // State 21: bracket_group -> '[' items ']' .
-    set_reduce_all_tokens(mut cells, 21, 22)
-
-    // Build ASCII runs for the 17-state lexer DFA:
-    //  0: start (skip ws, dispatch delims/string/char/slash/atom)
-    //  1: accept EOF (0)
-    //  2: accept '{' (1)
-    //  3: accept '}' (2)
-    //  4: accept '(' (3)
-    //  5: accept ')' (4)
-    //  6: accept '[' (5)
-    //  7: accept ']' (6)
-    //  8: inside "..." string
-    //  9: after '\' escape inside "..."
-    // 10: saw '/' (accepts atom 7; '/' enters comment state 11)
-    // 11: inside '//' line comment (accepts hidden extra `comment` 8 until '\n' or EOF)
-    // 12: atom run (accepts atom 7)
-    // 13: completed "..." or '...' literal (accepts atom 7)
-    // 14: saw '\'' (accepts atom 7 for lifetimes like `'a`; next char enters 15 or escape 16)
-    // 15: saw `'c` or `'\c` (closing '\'' completes literal in state 13)
-    // 16: saw `'\` (escaped char inside char literal -> state 15)
-    let skip0 = tree_sitter.LEX_SKIP_FLAG | 0u16
-    let no_acc = tree_sitter.LEX_NO_ACCEPT
-    let no_tr = tree_sitter.LEX_NO_TRANS
-
-    let runs: Vec<u8> = []
-    // State 0 runs (20 runs, starting at index 0):
-    let s0_start: u32 = 0
-    push_ascii_run(mut runs, 9, 10, skip0)     // \t, \n
-    push_ascii_run(mut runs, 13, 13, skip0)    // \r
-    push_ascii_run(mut runs, 32, 32, skip0)    // space
-    push_ascii_run(mut runs, 33, 33, 12)       // '!'
-    push_ascii_run(mut runs, 34, 34, 8)        // '"'
-    push_ascii_run(mut runs, 35, 38, 12)       // '#'..'&'
-    push_ascii_run(mut runs, 39, 39, 14)       // '\''
-    push_ascii_run(mut runs, 40, 40, 4)        // '('
-    push_ascii_run(mut runs, 41, 41, 5)        // ')'
-    push_ascii_run(mut runs, 42, 46, 12)       // '*'..'.'
-    push_ascii_run(mut runs, 47, 47, 10)       // '/'
-    push_ascii_run(mut runs, 48, 90, 12)       // '0'..'Z'
-    push_ascii_run(mut runs, 91, 91, 6)        // '['
-    push_ascii_run(mut runs, 92, 92, 12)       // '\'
-    push_ascii_run(mut runs, 93, 93, 7)        // ']'
-    push_ascii_run(mut runs, 94, 122, 12)      // '^'..'z'
-    push_ascii_run(mut runs, 123, 123, 2)      // '{'
-    push_ascii_run(mut runs, 124, 124, 12)     // '|'
-    push_ascii_run(mut runs, 125, 125, 3)      // '}'
-    push_ascii_run(mut runs, 126, 126, 12)     // '~'
-    let s0_len: u32 = 20
-
-    // State 8 (inside string): everything 1..127 except \n (10), " (34), \ (92)
-    let s8_start = s0_start + s0_len
-    push_ascii_run(mut runs, 1, 9, 8)
-    push_ascii_run(mut runs, 11, 33, 8)
-    push_ascii_run(mut runs, 34, 34, 13)       // closing '"'
-    push_ascii_run(mut runs, 35, 91, 8)
-    push_ascii_run(mut runs, 92, 92, 9)        // escape '\'
-    push_ascii_run(mut runs, 93, 127, 8)
-    let s8_len: u32 = 6
-
-    // State 9 (escape in string): any char except \n
-    let s9_start = s8_start + s8_len
-    push_ascii_run(mut runs, 1, 9, 8)
-    push_ascii_run(mut runs, 11, 127, 8)
-    let s9_len: u32 = 2
-
-    // State 10 (saw '/'): second '/' enters non-skip comment token state 11
-    let s10_start = s9_start + s9_len
-    push_ascii_run(mut runs, 47, 47, 11)
-    let s10_len: u32 = 1
-
-    // State 11 (line comment, accepts comment 8): consume until '\n' (stops before '\n')
-    let s11_start = s10_start + s10_len
-    push_ascii_run(mut runs, 1, 9, 11)
-    push_ascii_run(mut runs, 11, 127, 11)
-    let s11_len: u32 = 2
-
-    // State 12 (atom continuation): printable ASCII excluding delimiters, '"', '\'', '/'
-    let s12_start = s11_start + s11_len
-    push_ascii_run(mut runs, 33, 33, 12)
-    push_ascii_run(mut runs, 35, 38, 12)
-    push_ascii_run(mut runs, 42, 46, 12)
-    push_ascii_run(mut runs, 48, 90, 12)
-    push_ascii_run(mut runs, 92, 92, 12)
-    push_ascii_run(mut runs, 94, 122, 12)
-    push_ascii_run(mut runs, 124, 124, 12)
-    push_ascii_run(mut runs, 126, 126, 12)
-    let s12_len: u32 = 8
-
-    // State 14 (saw '\''): any non-newline, non-'\'' char -> 15; '\\' -> 16
-    let s14_start = s12_start + s12_len
-    push_ascii_run(mut runs, 1, 9, 15)
-    push_ascii_run(mut runs, 11, 38, 15)
-    push_ascii_run(mut runs, 40, 91, 15)
-    push_ascii_run(mut runs, 92, 92, 16)
-    push_ascii_run(mut runs, 93, 127, 15)
-    let s14_len: u32 = 5
-
-    // State 15 (saw `'c` or `'\c`): closing '\'' -> 13 (atom)
-    let s15_start = s14_start + s14_len
-    push_ascii_run(mut runs, 39, 39, 13)
-    let s15_len: u32 = 1
-
-    // State 16 (saw `'\`): any non-newline char -> 15
-    let s16_start = s15_start + s15_len
-    push_ascii_run(mut runs, 1, 9, 15)
-    push_ascii_run(mut runs, 11, 127, 15)
-    let s16_len: u32 = 2
-
-    let total_ascii_runs = s16_start + s16_len
-
-    // Assemble .bstb v2 binary buffer
-    let out = Vec.with_capacity<u8>(1280)
-    out.push_str("BSTB")
-    push_u32s(mut out, [BSTB_VERSION, BSTB_ABI])
-    out.resize_u8(BSTB_HEADER_BYTES, 0)
-
-    out.put_u32_le(HDR_SYMBOLS, SYM_COUNT.to_u32())
-    out.put_u32_le(HDR_TOKENS, TOK_COUNT.to_u32())
-    out.put_u32_le(HDR_STATES, STATE_COUNT.to_u32())
-    out.put_u32_le(HDR_LARGE_STATES, STATE_COUNT.to_u32())
-    out.put_u32_le(HDR_LEX_STATES, 17)
-    out.put_u32_le(HDR_LEX_ASCII, total_ascii_runs)
-    out.put_u32_le(HDR_ACTION_ENTRIES, action_entries)
-    out.put_u32_le(HDR_ACTION_ITEMS, action_items)
-
-    // Language name
-    push_len_str(mut out, "code_blocks")
-
-    // RLE-encoded large parse table
-    let rle_len = push_rle_zeros(mut out, cells.view_of())
-    out.put_u32_le(HDR_RLE_LEN, rle_len)
-
-    // Symbol metadata (15 symbols)
-    out.push_bytes([
-        0u8,
-        tree_sitter.META_VISIBLE,
-        tree_sitter.META_VISIBLE,
-        tree_sitter.META_VISIBLE,
-        tree_sitter.META_VISIBLE,
-        tree_sitter.META_VISIBLE,
-        tree_sitter.META_VISIBLE,
-        META_VIS_NAMED,
-        0u8,
-        META_VIS_NAMED,
-        0u8,
-        0u8,
-        META_VIS_NAMED,
-        META_VIS_NAMED,
-        META_VIS_NAMED,
-    ])
-
-    // Symbol names (15) + empty field[0] name
-    let sym_names: [str; 15] = [
-        "end", "{", "}", "(", ")", "[", "]", "atom", "comment",
-        "source_file", "items", "item", "block", "paren_group", "bracket_group",
-    ]
-    for name in sym_names {
-        push_len_str(mut out, name)
-    }
-    push_len_str(mut out, "")
-
-    // Lex modes for all 22 states (all use lex_state 0, ext 0, rw 0)
-    for _ in 0..STATE_COUNT {
-        push_u16s(mut out, [0u16, 0, 0])
-    }
-
-    // Action entries: 0 is empty, 1..=23 map 1:1 to actions 0..22
-    push_action_entry(mut out, 0, 0, 0)
-    for ai in 0..action_items {
-        push_action_entry(mut out, ai, 1, 1)
-    }
-
-    // Actions (23 items matching entry IDs 1..=23)
-    push_shift(mut out, 3)         // 1
-    push_shift(mut out, 4)         // 2
-    push_shift(mut out, 5)         // 3
-    push_shift(mut out, 6)         // 4
-    push_shift(mut out, 12)        // 5
-    push_shift(mut out, 14)        // 6
-    push_shift(mut out, 16)        // 7
-    push_shift(mut out, 19)        // 8
-    push_shift(mut out, 20)        // 9
-    push_shift(mut out, 21)        // 10
-    push_accept(mut out)           // 11
-    push_reduce(mut out, 9, 0)     // 12: source_file -> ε
-    push_reduce(mut out, 9, 1)     // 13: source_file -> items
-    push_reduce(mut out, 10, 1)    // 14: items -> item
-    push_reduce(mut out, 10, 2)    // 15: items -> items item
-    push_reduce(mut out, 11, 1)    // 16: item -> ...
-    push_reduce(mut out, 12, 2)    // 17: block -> '{' '}'
-    push_reduce(mut out, 12, 3)    // 18: block -> '{' items '}'
-    push_reduce(mut out, 13, 2)    // 19: paren_group -> '(' ')'
-    push_reduce(mut out, 13, 3)    // 20: paren_group -> '(' items ')'
-    push_reduce(mut out, 14, 2)    // 21: bracket_group -> '[' ']'
-    push_reduce(mut out, 14, 3)    // 22: bracket_group -> '[' items ']'
-    push_shift_extra(mut out)      // 23: shift extra `comment`
-
-    // Main lex DFA: 17 states
-    push_lex_state(mut out, no_acc, 1, 12, s0_start, s0_len)          // 0: start
-    push_lex_state(mut out, tree_sitter.SYM_EOF, no_tr, no_tr, 0, 0)  // 1: EOF
-    push_lex_state(mut out, 1, no_tr, no_tr, 0, 0)                    // 2: '{'
-    push_lex_state(mut out, 2, no_tr, no_tr, 0, 0)                    // 3: '}'
-    push_lex_state(mut out, 3, no_tr, no_tr, 0, 0)                    // 4: '('
-    push_lex_state(mut out, 4, no_tr, no_tr, 0, 0)                    // 5: ')'
-    push_lex_state(mut out, 5, no_tr, no_tr, 0, 0)                    // 6: '['
-    push_lex_state(mut out, 6, no_tr, no_tr, 0, 0)                    // 7: ']'
-    push_lex_state(mut out, no_acc, no_tr, 8, s8_start, s8_len)       // 8: string body
-    push_lex_state(mut out, no_acc, no_tr, 8, s9_start, s9_len)       // 9: string escape
-    push_lex_state(mut out, 7, no_tr, no_tr, s10_start, s10_len)      // 10: '/'
-    push_lex_state(mut out, 8, no_tr, 11, s11_start, s11_len)         // 11: '//' comment
-    push_lex_state(mut out, 7, no_tr, 12, s12_start, s12_len)         // 12: atom
-    push_lex_state(mut out, 7, no_tr, no_tr, 0, 0)                    // 13: literal end
-    push_lex_state(mut out, 7, no_tr, 15, s14_start, s14_len)         // 14: '\''
-    push_lex_state(mut out, no_acc, no_tr, no_tr, s15_start, s15_len) // 15: char body
-    push_lex_state(mut out, no_acc, no_tr, 15, s16_start, s16_len)    // 16: char escape
-
-    // ASCII runs table
-    out.push_bytes(runs.view_of())
-
-    out
 }
