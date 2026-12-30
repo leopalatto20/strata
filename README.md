@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icon.svg" width="64" height="64" alt="Strata icon">
+  <img src="assets/logo.png" width="128" height="128" alt="Strata logo">
   <h1>Strata</h1>
   <p><strong>Explore any Git repository as a living isometric 3D city.</strong></p>
   <p>Built in Blood · Treemap Districts · Time-Travel Scrubber · Co-Change Sky Arcs</p>
