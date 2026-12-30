@@ -437,8 +437,31 @@ pub fn hit_test(
         return .None
     }
 
+    let cx = viewport_w * 0.5 + cam.pan_x
+    let cy = viewport_h * 0.5 + cam.pan_y
+    let zoom = cam.zoom
     let best_prism: Option<Prism> = .None
     for prism in prisms {
+        if prism.w <= 0.0 || prism.h <= 0.0 || prism.height < 0.0 {
+            continue
+        }
+        // Fast screen-space AABB rejection before projecting all 7 vertices and 3 quads.
+        let left = cx + (prism.x - (prism.y + prism.h)) * zoom
+        if sx < left {
+            continue
+        }
+        let right = cx + ((prism.x + prism.w) - prism.y) * zoom
+        if sx > right {
+            continue
+        }
+        let top = cy + ((prism.x + prism.y) * ISO_Y_SCALE - prism.height) * zoom
+        if sy < top {
+            continue
+        }
+        let bottom = cy + ((prism.x + prism.w + prism.y + prism.h) * ISO_Y_SCALE) * zoom
+        if sy > bottom {
+            continue
+        }
         if best_prism is .Some(cur) {
             if !prism_is_in_front(prism, cur) {
                 continue

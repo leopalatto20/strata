@@ -80,29 +80,70 @@ pub struct AuthorStats {
 }
 
 /// Mutable accumulator for one file while walking commit deltas.
+///
+/// Uses an inline single-author fast path (allocating `counts` only when a second distinct author
+/// touches the file) and a fixed 8-element ring buffer for recent author switches.
 priv struct FileAuthorAcc {
-    priv counts: Map<u32, u64>
-    priv recent: Vec<u32>
+    priv first_author: u32
+    priv counts: Option<Map<u32, u64>>
+    priv recent: [u32; 8]
+    priv recent_len: u64
+    priv recent_head: u64
     priv total_touches: u64
 }
 
 priv fn FileAuthorAcc.new() -> FileAuthorAcc {
-    FileAuthorAcc { counts: Map.new(), recent: [], total_touches: 0 }
+    FileAuthorAcc {
+        first_author: 0,
+        counts: .None,
+        recent: [0u32; 8],
+        recent_len: 0,
+        recent_head: 0,
+        total_touches: 0,
+    }
 }
 
 priv fn FileAuthorAcc.record(mut acc: FileAuthorAcc, author_id: u32) {
-    let prev = acc.counts.lookup(author_id) ?? 0u64
-    acc.counts.insert(author_id, prev + 1)
+    if acc.total_touches == 0 {
+        acc.first_author = author_id
+    } else if acc.counts.is_some() {
+        let maybe = std.mem.replace(mut acc.counts, .None)
+        if move maybe is .Some(m) {
+            let prev = m.lookup(author_id) ?? 0u64
+            m.insert(author_id, prev + 1)
+            acc.counts = .Some(move m)
+        }
+    } else if author_id != acc.first_author {
+        let m: Map<u32, u64> = Map.new()
+        m.insert(acc.first_author, acc.total_touches)
+        m.insert(author_id, 1)
+        acc.counts = .Some(move m)
+    }
     acc.total_touches += 1
-    acc.recent.push(author_id)
+    acc.recent[acc.recent_head] = author_id
+    acc.recent_head = (acc.recent_head + 1) % RECENT_SWITCH_WINDOW
+    if acc.recent_len < RECENT_SWITCH_WINDOW {
+        acc.recent_len += 1
+    }
 }
 
 /// Computes normalized entropy, recent switches, primary author, and contention from `acc`.
 priv fn finalize_author_stats(acc: FileAuthorAcc) -> FileAuthorStats {
-    if acc.total_touches == 0 || acc.counts.len() == 0 {
+    if acc.total_touches == 0 {
         return FileAuthorStats.empty()
     }
-    let keys = acc.counts.keys_view()
+    if acc.counts is .None {
+        return FileAuthorStats {
+            primary_author_id: acc.first_author,
+            total_touches: acc.total_touches,
+            distinct_authors: 1,
+            recent_switches: 0,
+            entropy: 0.0,
+            contention: 0.0,
+        }
+    }
+    let .Some(counts) = acc.counts else { return FileAuthorStats.empty() }
+    let keys = counts.keys_view()
     let distinct = keys.len()
     let primary: u32 = 0
     let best_count: u64 = 0
@@ -111,7 +152,7 @@ priv fn finalize_author_stats(acc: FileAuthorAcc) -> FileAuthorStats {
     let raw_entropy: f64 = 0.0
 
     for author_id in keys {
-        let c = acc.counts.lookup(author_id) ?? 0u64
+        let c = counts.lookup(author_id) ?? 0u64
         if c == 0 {
             continue
         }
@@ -135,14 +176,16 @@ priv fn finalize_author_stats(acc: FileAuthorAcc) -> FileAuthorStats {
         }
     }
 
-    let n_recent = acc.recent.len()
-    let win_start = if n_recent > RECENT_SWITCH_WINDOW { n_recent - RECENT_SWITCH_WINDOW } else { 0 }
-    let win_len = n_recent - win_start
+    let win_len = acc.recent_len
     let switches: u64 = 0
     if win_len >= 2 {
-        for i in (win_start + 1)..n_recent {
-            if acc.recent[i] != acc.recent[i - 1] {
+        let oldest = if win_len < RECENT_SWITCH_WINDOW { 0 } else { acc.recent_head }
+        let prev = acc.recent[oldest]
+        for k in 1..win_len {
+            let cur = acc.recent[(oldest + k) % RECENT_SWITCH_WINDOW]
+            if cur != prev {
                 switches += 1
+                prev = cur
             }
         }
     }

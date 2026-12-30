@@ -14,6 +14,12 @@ pub const KEYFRAME_STRIDE: u64 = 64
 /// Bytes scanned for a NUL byte when deciding whether a blob is binary (Git's heuristic).
 priv const BINARY_SNIFF_BYTES: u64 = 8000
 
+/// Sentinel `blob_id` when no Git blob OID is associated with a `FileEntry` or `FileChange`.
+pub const NO_BLOB: u32 = std.u32.MAX
+
+/// Maximum total bytes kept in the live-file blob cache during `Timeline.load` (32 MiB).
+priv const MAX_LIVE_BLOB_CACHE_BYTES: u64 = 33554432
+
 /// Tree-entry mode type bits for a submodule commit (gitlink), which has no blob to read.
 priv const MODE_TYPE_MASK: u32 = 0xF000
 priv const MODE_GITLINK: u32 = 0xE000
@@ -44,6 +50,8 @@ pub struct FileEntry {
     pub last_author_id: u32
     /// Number of commits that added, modified or renamed this file (renames carry history).
     pub churn_count: u64
+    /// Interned index into `Timeline.blobs`, or `NO_BLOB` when unavailable.
+    pub blob_id: u32 = NO_BLOB
 }
 
 /// Every live file at one commit, sorted by `file_id`.
@@ -94,6 +102,8 @@ pub struct FileChange {
     pub bytes: u64
     pub lines_added: u64
     pub lines_deleted: u64
+    /// Interned index into `Timeline.blobs` after the change (`NO_BLOB` for `Delete`).
+    pub blob_id: u32 = NO_BLOB
 }
 
 /// The file changes one commit applies to its first parent's state.
@@ -130,6 +140,8 @@ pub struct CommitMeta {
     pub files_touched: u64
     pub lines_added: u64
     pub lines_deleted: u64
+    /// Interned index into `Timeline.blobs` after the change (`NO_BLOB` for `Delete`).
+    pub blob_id: u32 = NO_BLOB
 }
 
 /// Largest size one file reached anywhere in history.
@@ -149,6 +161,8 @@ pub struct Timeline {
     pub files: Vec<str>
     /// Every author name observed, indexed by `AuthorId`.
     pub authors: Vec<str>
+    /// Every distinct blob OID observed, indexed by `blob_id`.
+    pub blobs: Vec<git.Oid>
     /// Peak footprint per `FileId`.
     pub peaks: Vec<FilePeak>
     /// Snapshots at commits `0, stride, 2 * stride, ...`.
@@ -184,8 +198,12 @@ pub fn Timeline.load_with_stride(
         file_ids: Map.new(),
         authors: [],
         author_ids: Map.new(),
+        blobs: [],
+        blob_ids: Map.new(),
         peaks: [],
         live: [],
+        live_blobs: [],
+        live_blob_bytes: 0,
         facts: Map.new(),
     }
     let commits: Vec<CommitMeta> = Vec.with_capacity(entries.len())
@@ -235,6 +253,7 @@ pub fn Timeline.load_with_stride(
         commits,
         files: b.files,
         authors: b.authors,
+        blobs: b.blobs,
         peaks: b.peaks,
         keyframes,
         deltas,
@@ -256,6 +275,15 @@ pub fn Timeline.file_count(t: Timeline) -> u64 { t.files.len() }
 
 /// Number of distinct authors.
 pub fn Timeline.author_count(t: Timeline) -> u64 { t.authors.len() }
+
+/// Resolves an interned `blob_id` to its `git.Oid`, or `.None` if `NO_BLOB` / out of range.
+pub fn Timeline.blob_oid(t: Timeline, blob_id: u32) -> Option<git.Oid> {
+    if blob_id == NO_BLOB {
+        return .None
+    }
+    let ix = blob_id.to_u64()
+    if ix < t.blobs.len() { .Some(t.blobs[ix]) } else { .None }
+}
 
 /// The live files at `commit_ix`, rebuilt from the nearest keyframe at or before it.
 pub fn Timeline.state_at(t: Timeline, commit_ix: u64) -> CommitState fails { IngestError } {
@@ -299,15 +327,26 @@ priv struct BlobFacts {
     priv bytes: u64
 }
 
+/// Cached live blob bytes for one `FileId`, avoiding redundant git decompression on modify.
+priv struct CachedBlob {
+    priv oid: git.Oid
+    priv data: Vec<u8>
+}
+
 /// Mutable interning and live-state tables used while walking history.
 priv struct Builder {
     priv files: Vec<str>
     priv file_ids: Map<str, u32>
     priv authors: Vec<str>
     priv author_ids: Map<str, u32>
+    priv blobs: Vec<git.Oid>
+    priv blob_ids: Map<git.Oid, u32>
     priv peaks: Vec<FilePeak>
     /// Live entry per `FileId` at the commit being ingested.
     priv live: Vec<Option<FileEntry>>
+    /// Cached raw bytes for live files, bounded by `MAX_LIVE_BLOB_CACHE_BYTES`.
+    priv live_blobs: Vec<Option<CachedBlob>>
+    priv live_blob_bytes: u64
     /// Blob facts cache keyed by blob ID (renames and reverts reuse blobs).
     priv facts: Map<git.Oid, BlobFacts>
 }
@@ -320,13 +359,50 @@ priv fn intern(mut names: Vec<str>, mut ids: Map<str, u32>, name: str) -> u32 {
     id
 }
 
+priv fn intern_blob(mut b: Builder, oid: git.Oid) -> u32 {
+    if b.blob_ids.get_cloned(oid) is .Some(id) { return id }
+    let id = b.blobs.len().to_u32()
+    b.blobs.push(oid)
+    b.blob_ids.insert(oid, id)
+    id
+}
+
 priv fn intern_file(mut b: Builder, path: str) -> u32 {
     let id = intern(mut b.files, mut b.file_ids, path)
     if id.to_u64() == b.live.len() {
         b.live.push(.None)
+        b.live_blobs.push(.None)
         b.peaks.push(FilePeak { lines: 0, bytes: 0 })
     }
     id
+}
+
+priv fn clear_live_blob(mut b: Builder, fid: u32) {
+    let ix = fid.to_u64()
+    if ix >= b.live_blobs.len() { return }
+    if std.mem.replace(mut b.live_blobs[ix], .None) is .Some(old) {
+        if b.live_blob_bytes >= old.data.len() {
+            b.live_blob_bytes -= old.data.len()
+        } else {
+            b.live_blob_bytes = 0
+        }
+    }
+}
+
+priv fn store_live_blob(mut b: Builder, fid: u32, oid: git.Oid, move data: Vec<u8>) {
+    clear_live_blob(mut b, fid)
+    let sz = data.len()
+    if b.live_blob_bytes + sz <= MAX_LIVE_BLOB_CACHE_BYTES {
+        b.live_blob_bytes += sz
+        b.live_blobs[fid.to_u64()] = .Some(CachedBlob { oid, data })
+    }
+}
+
+priv fn move_live_blob(mut b: Builder, from_fid: u32, to_fid: u32) {
+    if from_fid == to_fid { return }
+    clear_live_blob(mut b, to_fid)
+    let carried = std.mem.replace(mut b.live_blobs[from_fid.to_u64()], .None)
+    b.live_blobs[to_fid.to_u64()] = move carried
 }
 
 priv fn is_gitlink(mode: u32) -> bool { (mode & MODE_TYPE_MASK) == MODE_GITLINK }
@@ -356,33 +432,54 @@ priv fn read_blob_bounded(
     }
 }
 
-priv fn blob_facts(
-    mut b: Builder, mut store: git.object.Store, oid: git.Oid,
-) -> BlobFacts needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    if b.facts.get_cloned(oid) is .Some(f) { return f }
-    let f = match read_blob_bounded(mut store, oid)? {
-        .Some(data) => BlobFacts { lines: count_lines(data.view_of()), bytes: data.len() },
-        .None => {
-            let bytes = try {
-                store.read_header(oid)?.size
-            } catch {
-                git.Error.ObjectTooLarge { size } => size,
-                _ => ?,
+priv fn blob_facts_and_data(
+    mut b: Builder, mut store: git.object.Store, oid: git.Oid, need_data: bool,
+) -> (BlobFacts, Option<Vec<u8>>) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if !need_data {
+        if b.facts.get_cloned(oid) is .Some(f) { return (f, .None) }
+    }
+    match read_blob_bounded(mut store, oid)? {
+        .Some(data) => {
+            let f = if b.facts.get_cloned(oid) is .Some(cached) {
+                cached
+            } else {
+                let computed = BlobFacts { lines: count_lines(data.view_of()), bytes: data.len() }
+                b.facts.insert(oid, computed)
+                computed
             }
-            BlobFacts { lines: 0, bytes }
+            (f, .Some(data))
+        }
+        .None => {
+            let f = if b.facts.get_cloned(oid) is .Some(cached) {
+                cached
+            } else {
+                let bytes = try {
+                    store.read_header(oid)?.size
+                } catch {
+                    git.Error.ObjectTooLarge { size } => size,
+                    _ => ?,
+                }
+                let computed = BlobFacts { lines: 0, bytes }
+                b.facts.insert(oid, computed)
+                computed
+            }
+            (f, .None)
         }
     }
-    b.facts.insert(oid, f)
-    f
 }
 
-/// Lines added and deleted between two blobs; `(0, 0)` when either is binary or oversized.
-priv fn line_stats(
-    mut store: git.object.Store, old_oid: git.Oid, new_oid: git.Oid,
-) -> (u64, u64) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
-    let .Some(a) = read_blob_bounded(mut store, old_oid)? else { return (0, 0) }
-    let .Some(c) = read_blob_bounded(mut store, new_oid)? else { return (0, 0) }
-    let d = git.diff.diff_blobs(a.view_of(), c.view_of(), 0)
+/// Lines added and deleted between `old_bytes` and `new_bytes`; `(0, 0)` when binary.
+priv fn line_stats_from_bytes(old_bytes: [u8], new_bytes: [u8], new_facts: BlobFacts) -> (u64, u64) {
+    if (new_facts.bytes > 0 && new_facts.lines == 0) || looks_binary(old_bytes) {
+        return (0, 0)
+    }
+    if old_bytes.len() == 0 {
+        return (new_facts.lines, 0)
+    }
+    if new_bytes.len() == 0 {
+        return (0, count_lines(old_bytes))
+    }
+    let d = git.diff.diff_blobs(old_bytes, new_bytes, 0)
     if d.is_binary { (0, 0) } else { (d.stats.added, d.stats.deleted) }
 }
 
@@ -411,23 +508,69 @@ priv fn classify(
         if is_gitlink(d.new_mode) {
             // Treat a file replaced by a submodule as a deletion; skip submodule-only changes.
             if !is_gitlink(d.old_mode) && d.old_oid is .Some(_) {
-                out.push(delete_change(mut b, d.path))
+                let del = delete_change(mut b, d.path)
+                clear_live_blob(mut b, del.file_id)
+                out.push(del)
             }
             continue
         }
-        let facts = blob_facts(mut b, mut store, new_oid)?
+        let blob_id = intern_blob(mut b, new_oid)
         let was_file = d.old_oid is .Some(_) && !is_gitlink(d.old_mode)
         if was_file {
             let .Some(old_oid) = d.old_oid else { continue }
             let file_id = intern_file(mut b, d.path)
-            let (added, deleted) = line_stats(mut store, old_oid, new_oid)?
+            if old_oid == new_oid {
+                let (facts, _) = blob_facts_and_data(mut b, mut store, new_oid, false)?
+                out.push(FileChange {
+                    kind: ChangeKind.Modify, file_id, old_file_id: file_id,
+                    lines: facts.lines, bytes: facts.bytes, lines_added: 0, lines_deleted: 0,
+                    blob_id,
+                })
+                continue
+            }
+            let (facts, maybe_new) = blob_facts_and_data(mut b, mut store, new_oid, true)?
+            let (added, deleted): (u64, u64) = match move maybe_new {
+                .Some(new_data) => {
+                    let prev_cached = std.mem.replace(mut b.live_blobs[file_id.to_u64()], .None)
+                    let stats = match move prev_cached {
+                        .Some(cb) => {
+                            if b.live_blob_bytes >= cb.data.len() {
+                                b.live_blob_bytes -= cb.data.len()
+                            } else {
+                                b.live_blob_bytes = 0
+                            }
+                            if cb.oid == old_oid {
+                                line_stats_from_bytes(cb.data.view_of(), new_data.view_of(), facts)
+                            } else {
+                                match read_blob_bounded(mut store, old_oid)? {
+                                    .Some(old_data) => line_stats_from_bytes(old_data.view_of(), new_data.view_of(), facts),
+                                    .None => (0, 0),
+                                }
+                            }
+                        }
+                        .None => match read_blob_bounded(mut store, old_oid)? {
+                            .Some(old_data) => line_stats_from_bytes(old_data.view_of(), new_data.view_of(), facts),
+                            .None => (0, 0),
+                        },
+                    }
+                    store_live_blob(mut b, file_id, new_oid, move new_data)
+                    stats
+                }
+                .None => {
+                    clear_live_blob(mut b, file_id)
+                    (0, 0)
+                }
+            }
             out.push(FileChange {
                 kind: ChangeKind.Modify, file_id, old_file_id: file_id,
                 lines: facts.lines, bytes: facts.bytes, lines_added: added, lines_deleted: deleted,
+                blob_id,
             })
             continue
         }
         // Added (or a submodule replaced by a file): look for an exact rename source.
+        let has_rename_cand = deleted_by_blob.contains(new_oid)
+        let (facts, maybe_new) = blob_facts_and_data(mut b, mut store, new_oid, !has_rename_cand)?
         let source: Option<u64> = .None
         if facts.bytes > 0 && deleted_by_blob.get_cloned(new_oid) is .Some(cands) {
             for c in cands {
@@ -441,14 +584,20 @@ priv fn classify(
         if source is .Some(src) {
             rename_used[src] = true
             let old_file_id = intern_file(mut b, diffs[src].path)
+            move_live_blob(mut b, old_file_id, file_id)
             out.push(FileChange {
                 kind: ChangeKind.Rename, file_id, old_file_id,
                 lines: facts.lines, bytes: facts.bytes, lines_added: 0, lines_deleted: 0,
+                blob_id,
             })
         } else {
+            if move maybe_new is .Some(new_data) {
+                store_live_blob(mut b, file_id, new_oid, move new_data)
+            }
             out.push(FileChange {
                 kind: ChangeKind.Add, file_id, old_file_id: file_id,
                 lines: facts.lines, bytes: facts.bytes, lines_added: facts.lines, lines_deleted: 0,
+                blob_id,
             })
         }
     }
@@ -456,7 +605,9 @@ priv fn classify(
     for i in 0..diffs.len() {
         let d = diffs[i]
         if d.kind != git.diff.DeltaKind.Deleted || rename_used[i] || is_gitlink(d.old_mode) { continue }
-        out.push(delete_change(mut b, d.path))
+        let del = delete_change(mut b, d.path)
+        clear_live_blob(mut b, del.file_id)
+        out.push(del)
     }
     out
 }
@@ -507,6 +658,7 @@ priv fn touched(c: FileChange, ix: u64, author_id: u32, churn: u64) -> FileEntry
         last_touched_commit: ix,
         last_author_id: author_id,
         churn_count: churn,
+        blob_id: c.blob_id,
     }
 }
 
